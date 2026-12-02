@@ -813,7 +813,7 @@ try {
     // ───────────────────────── Atualização (sempre pergunta; só instala .exe assinado pela chave do autor) ─────────────────────────
     static class Updater
     {
-        public const string Version = "1.2";
+        public const string Version = "1.3";
         const string Repo = "ottospike/LiveStore";
         const string Api = "https://api.github.com/repos/" + Repo + "/releases/latest";
         const string Page = "https://github.com/" + Repo + "/releases/latest";
@@ -829,7 +829,9 @@ try {
             return System.Version.TryParse(t, out v) ? v : null;
         }
 
-        static byte[] Download(string url, int maxBytes)
+        static byte[] Download(string url, int maxBytes) { return Download(url, maxBytes, null); }
+
+        static byte[] Download(string url, int maxBytes, Action<int> percent)
         {
             var req = (HttpWebRequest)WebRequest.Create(url);
             req.UserAgent = "LiveStore";
@@ -839,11 +841,13 @@ try {
             using (var st = r.GetResponseStream())
             using (var ms = new MemoryStream())
             {
-                var buf = new byte[65536]; int n;
+                long total = r.ContentLength;
+                var buf = new byte[16384]; int n;
                 while ((n = st.Read(buf, 0, buf.Length)) > 0)
                 {
                     ms.Write(buf, 0, n);
                     if (ms.Length > maxBytes) throw new Exception("arquivo maior que o esperado");
+                    if (percent != null && total > 0) percent((int)(ms.Length * 100 / total));
                 }
                 return ms.ToArray();
             }
@@ -906,16 +910,23 @@ try {
         static void Install(Control ui, string tag)
         {
             App.Log("Baixando " + tag + "...");
+            var prog = new UpdateProgress(tag);
+            prog.Show();
+            Action<string, int> step = (text, pct) => { try { prog.BeginInvoke(new Action(() => prog.Set(text, pct))); } catch { } };
             Task.Run(() =>
             {
                 string fail = null;
                 try
                 {
                     var baseUrl = "https://github.com/" + Repo + "/releases/download/" + tag + "/";
-                    var exe = Download(baseUrl + "LiveStore.exe", 5 * 1024 * 1024);
+                    step("Baixando " + tag + "…", 0);
+                    var exe = Download(baseUrl + "LiveStore.exe", 5 * 1024 * 1024, pct => step("Baixando " + tag + "… " + pct + "%", pct * 85 / 100));
                     var sig = Download(baseUrl + "LiveStore.exe.sig", 4096);
+                    step("Conferindo assinatura digital…", 90);
                     if (!SignatureOk(exe, sig)) throw new Exception("ASSINATURA INVÁLIDA, atualização recusada por segurança");
                     App.Log("Assinatura conferida. Instalando " + tag + "...");
+                    step("Assinatura OK. Instalando e reiniciando…", 100);
+                    Thread.Sleep(700);
 
                     var path = Application.ExecutablePath;
                     var old = path + ".old";
@@ -925,11 +936,12 @@ try {
                     catch { try { File.Move(old, path); } catch { } throw; }
 
                     // abre a versão nova, que espera este processo sair (instância única)
-                    Process.Start(new ProcessStartInfo(path, "--tray --wait-pid " + Process.GetCurrentProcess().Id) { UseShellExecute = false });
+                    Process.Start(new ProcessStartInfo(path, "--tray --atualizado --wait-pid " + Process.GetCurrentProcess().Id) { UseShellExecute = false });
                 }
                 catch (Exception e) { fail = e.Message; }
                 ui.BeginInvoke(new Action(() =>
                 {
+                    prog.Close();
                     if (fail != null)
                     {
                         App.Log("Atualização falhou: " + fail);
@@ -941,6 +953,34 @@ try {
                     if (QuitApp != null) QuitApp(); else Application.Exit();
                 }));
             });
+        }
+    }
+
+    // janelinha com barra de progresso da atualização
+    class UpdateProgress : Form
+    {
+        readonly Label text = new Label();
+        readonly ProgressBar bar = new ProgressBar();
+
+        public UpdateProgress(string tag)
+        {
+            Text = "Atualizando o LiveStore";
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            ControlBox = false; MaximizeBox = false; MinimizeBox = false; ShowInTaskbar = true; TopMost = true;
+            StartPosition = FormStartPosition.CenterScreen;
+            AutoScaleDimensions = new SizeF(96f, 96f); AutoScaleMode = AutoScaleMode.Dpi;
+            ClientSize = new Size(380, 96);
+            BackColor = Color.FromArgb(24, 24, 27); ForeColor = Color.FromArgb(239, 239, 241);
+            Font = new Font("Segoe UI", 9.5f);
+            text.SetBounds(18, 16, 344, 22); text.Text = "Preparando " + tag + "…";
+            bar.SetBounds(18, 48, 344, 18); bar.Style = ProgressBarStyle.Continuous; bar.Minimum = 0; bar.Maximum = 100;
+            Controls.Add(text); Controls.Add(bar);
+        }
+
+        public void Set(string t, int pct)
+        {
+            text.Text = t;
+            bar.Value = Math.Max(0, Math.Min(100, pct));
         }
     }
 
@@ -1937,6 +1977,8 @@ try {
                 try { Process.GetProcessById(oldPid).WaitForExit(20000); } catch { }
             }
             Updater.CleanupOld();
+            if (args.Contains("--atualizado"))
+                App.Notify("info", "LiveStore atualizado", "Agora você está na v" + Updater.Version + ". Tudo continua rodando normalmente.");
 
             bool created;
             using (var mtx = new Mutex(true, @"Local\LiveStore_SingleInstance", out created))
