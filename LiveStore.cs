@@ -810,12 +810,16 @@ try {
         static string Cut(string s, int n) { s = s ?? ""; return s.Length <= n ? s : s.Substring(0, n) + "…"; }
     }
 
-    // ───────────────────────── Verificar atualização (só consulta; nunca baixa nem executa) ─────────────────────────
+    // ───────────────────────── Atualização (sempre pergunta; só instala .exe assinado pela chave do autor) ─────────────────────────
     static class Updater
     {
-        public const string Version = "1.1";
-        const string Api = "https://api.github.com/repos/ottospike/LiveStore/releases/latest";
-        const string Page = "https://github.com/ottospike/LiveStore/releases/latest";
+        public const string Version = "1.2";
+        const string Repo = "ottospike/LiveStore";
+        const string Api = "https://api.github.com/repos/" + Repo + "/releases/latest";
+        const string Page = "https://github.com/" + Repo + "/releases/latest";
+        // Chave PÚBLICA do autor. Só confere assinaturas; a chave privada nunca sai do PC do autor.
+        const string PublicKey = "<RSAKeyValue><Modulus>tBhBJD9jK1WMaF2tKWirPtIM09cA/IVld8rdWdH5Cv9hxkxU8F4/H3414XpMPIZK+tRb5tawyfxg2BOF7SVfVxqOL8hyoYFuqpu2sQmwzrLLFTT72z5ddeptIYSDBd6XzPSfUzHvdoUJABKYjQY96pmV2+tbv+wQKiECuzOFHuJUXR46m34FiniQmWMt5D59xbYjsADPsMCDpwaUteJBK0puddd8HR0r2BWURgxOJ0Wo7mXPqMsEJE8P/OgabR3WTkLktWygLzL2ESPbnsGaybt4mi6dhBr8FjwCdIRT6EpnQVt3f6ybID4WChvSW9jPBNscl90OiiixzTIQPS4SYy5lii3WTEbe6UnB27HwrrqMA05ERJ1SmmZgMcIZ1kyWUOwrLqyeywygJ76tYZOLzL33XA2UIxxlZYcLG+L5RKI5dTFhphA2/O1K86LWZw0HiQRohPBy9KGmoeZbLbTWk8t4pfWA26722W4JnjXfselgtys7H+vGzDz0Z2tz6WUB</Modulus><Exponent>AQAB</Exponent></RSAKeyValue>";
+        public static Action QuitApp; // definido pela bandeja: encerra o app de forma limpa
 
         static System.Version Parse(string tag)
         {
@@ -823,6 +827,41 @@ try {
             var t = (tag ?? "").Trim().TrimStart('v', 'V');
             if (t.IndexOf('.') < 0) t += ".0";
             return System.Version.TryParse(t, out v) ? v : null;
+        }
+
+        static byte[] Download(string url, int maxBytes)
+        {
+            var req = (HttpWebRequest)WebRequest.Create(url);
+            req.UserAgent = "LiveStore";
+            req.Timeout = 20000; req.ReadWriteTimeout = 20000;
+            req.AllowAutoRedirect = true;
+            using (var r = req.GetResponse())
+            using (var st = r.GetResponseStream())
+            using (var ms = new MemoryStream())
+            {
+                var buf = new byte[65536]; int n;
+                while ((n = st.Read(buf, 0, buf.Length)) > 0)
+                {
+                    ms.Write(buf, 0, n);
+                    if (ms.Length > maxBytes) throw new Exception("arquivo maior que o esperado");
+                }
+                return ms.ToArray();
+            }
+        }
+
+        static bool SignatureOk(byte[] data, byte[] sig)
+        {
+            using (var rsa = new System.Security.Cryptography.RSACryptoServiceProvider())
+            {
+                rsa.FromXmlString(PublicKey);
+                return rsa.VerifyData(data, "SHA256", sig);
+            }
+        }
+
+        // apaga a cópia antiga deixada pela última atualização
+        public static void CleanupOld()
+        {
+            try { var old = Application.ExecutablePath + ".old"; if (File.Exists(old)) File.Delete(old); } catch { }
         }
 
         public static void Check(Control ui)
@@ -845,20 +884,61 @@ try {
                 {
                     var mine = Parse(Version);
                     var remote = Parse(tag);
-                    if (err != null || remote == null)
+                    // a tag vai na URL de download: só aceita v/V, dígitos e pontos
+                    if (err != null || remote == null || tag.Any(c => !(char.IsDigit(c) || c == '.' || c == 'v' || c == 'V')))
                     {
                         App.Log("Não consegui verificar atualização: " + (err ?? "resposta inválida"));
                         MessageBox.Show("Não consegui verificar agora. Tente de novo mais tarde.", "LiveStore");
                         return;
                     }
-                    if (remote > mine)
+                    if (!(remote > mine)) { MessageBox.Show("Você já está na versão mais recente (v" + Version + ").", "LiveStore"); return; }
+
+                    App.Log("Nova versão disponível: " + tag + " (atual: v" + Version + ").");
+                    var ask = MessageBox.Show("Nova versão disponível: " + tag + " (você está na v" + Version + ").\n\n" +
+                        "Atualizar agora? O LiveStore baixa do GitHub, confere a assinatura digital e reinicia sozinho. Seu login continua salvo.",
+                        "LiveStore", MessageBoxButtons.YesNo, MessageBoxIcon.Information);
+                    if (ask != DialogResult.Yes) return;
+                    Install(ui, tag);
+                }));
+            });
+        }
+
+        static void Install(Control ui, string tag)
+        {
+            App.Log("Baixando " + tag + "...");
+            Task.Run(() =>
+            {
+                string fail = null;
+                try
+                {
+                    var baseUrl = "https://github.com/" + Repo + "/releases/download/" + tag + "/";
+                    var exe = Download(baseUrl + "LiveStore.exe", 5 * 1024 * 1024);
+                    var sig = Download(baseUrl + "LiveStore.exe.sig", 4096);
+                    if (!SignatureOk(exe, sig)) throw new Exception("ASSINATURA INVÁLIDA, atualização recusada por segurança");
+                    App.Log("Assinatura conferida. Instalando " + tag + "...");
+
+                    var path = Application.ExecutablePath;
+                    var old = path + ".old";
+                    try { if (File.Exists(old)) File.Delete(old); } catch { }
+                    File.Move(path, old);                 // o Windows permite renomear o exe em uso
+                    try { File.WriteAllBytes(path, exe); }
+                    catch { try { File.Move(old, path); } catch { } throw; }
+
+                    // abre a versão nova, que espera este processo sair (instância única)
+                    Process.Start(new ProcessStartInfo(path, "--tray --wait-pid " + Process.GetCurrentProcess().Id) { UseShellExecute = false });
+                }
+                catch (Exception e) { fail = e.Message; }
+                ui.BeginInvoke(new Action(() =>
+                {
+                    if (fail != null)
                     {
-                        App.Log("Nova versão disponível: " + tag + " (atual: v" + Version + ").");
-                        var r = MessageBox.Show("Nova versão disponível: " + tag + "\nVocê está na v" + Version + ".\n\nAbrir a página de download?\n(Feche o LiveStore e substitua o .exe pelo novo.)",
-                            "LiveStore", MessageBoxButtons.YesNo, MessageBoxIcon.Information);
+                        App.Log("Atualização falhou: " + fail);
+                        var r = MessageBox.Show("Não foi possível atualizar: " + fail + "\n\nAbrir a página de download?", "LiveStore", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
                         if (r == DialogResult.Yes) Process.Start(Page);
+                        return;
                     }
-                    else MessageBox.Show("Você já está na versão mais recente (v" + Version + ").", "LiveStore");
+                    App.Log("Atualizado para " + tag + ". Reiniciando...");
+                    if (QuitApp != null) QuitApp(); else Application.Exit();
                 }));
             });
         }
@@ -1331,6 +1411,7 @@ try {
             };
             Update();
             tray.Visible = true;
+            Updater.QuitApp = Quit;
             eng.Start();
             timer.Tick += (s, a) => Update();
             timer.Start();
@@ -1849,6 +1930,14 @@ try {
         [STAThread]
         static void Main(string[] args)
         {
+            var wi = Array.IndexOf(args, "--wait-pid");
+            int oldPid;
+            if (wi >= 0 && wi + 1 < args.Length && int.TryParse(args[wi + 1], out oldPid))
+            {
+                try { Process.GetProcessById(oldPid).WaitForExit(20000); } catch { }
+            }
+            Updater.CleanupOld();
+
             bool created;
             using (var mtx = new Mutex(true, @"Local\LiveStore_SingleInstance", out created))
             {
