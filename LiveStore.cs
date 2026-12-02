@@ -536,6 +536,21 @@ try {
             }
         }
         int errors;
+        string myTarget;
+
+        // garante UMA única aba/stream: fecha qualquer outra página que tenha aparecido (pop-up, nova aba etc.)
+        void EnforceSingleTab()
+        {
+            bool mine = false;
+            foreach (var t in Json.Arr(br.Cdp.Send("Target.getTargets"), "targetInfos"))
+            {
+                if (Json.Str(t, "type") != "page") continue;
+                var id = Json.Str(t, "targetId");
+                if (id == myTarget) { mine = true; continue; }
+                try { br.Cdp.Send("Target.closeTarget", new { targetId = id }); App.Log("Aba extra fechada (" + Json.Str(t, "url") + "). Só uma live por vez."); } catch { }
+            }
+            if (!mine) throw new Exception("a aba principal sumiu; reiniciando o navegador");
+        }
         bool netDown, netNotified;
         DateTime netDownSince;
         readonly List<DateTime> launches = new List<DateTime>();
@@ -585,6 +600,7 @@ try {
                 if (Json.Str(t, "type") == "page") { targetId = Json.Str(t, "targetId"); break; }
             if (targetId == null) targetId = Json.Str(br.Cdp.Send("Target.createTarget", new { url = "about:blank" }), "targetId");
             session = Json.Str(br.Cdp.Send("Target.attachToTarget", new { targetId = targetId, flatten = true }), "sessionId");
+            myTarget = targetId;
 
             var ua = Json.Str(br.Cdp.Send("Browser.getVersion"), "userAgent") ?? "";
             Page("Network.setUserAgentOverride", new { userAgent = ua.Replace("HeadlessChrome", "Chrome") });
@@ -617,6 +633,7 @@ try {
 
             if (paused) { if (br != null) { CloseBrowser(); App.Log("Pausado. Navegador fechado."); } return; }
             if (!needLogin) EnsureBrowser();
+            if (br != null) { try { EnforceSingleTab(); } catch { CloseBrowser(); throw; } }
             if (br == null)
             {
                 // sem login não abre navegador, mas mostra no painel quem está ao vivo
@@ -1179,6 +1196,19 @@ try {
             menu.Opening += (s, a) => { miStart.Checked = Autostart.Get(); };
 
             panel = new Panel(eng, Ico(Ui.Accent));
+            GC.KeepAlive(panel.Handle); // permite BeginInvoke mesmo com o painel ainda escondido
+
+            // outra cópia do exe foi aberta: mostra o painel desta em vez de rodar duas
+            var showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, Program.ShowEventName);
+            var waiter = new Thread(() =>
+            {
+                while (true)
+                {
+                    showEvent.WaitOne();
+                    try { panel.BeginInvoke(new Action(ShowPanel)); } catch { }
+                }
+            }) { IsBackground = true };
+            waiter.Start();
             panel.HiddenToTray += (s, a) =>
             {
                 if (warnedHidden) return;
@@ -1711,13 +1741,21 @@ try {
     {
         [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
 
+        public const string ShowEventName = @"Local\LiveStore_ShowPanel";
+
         [STAThread]
         static void Main(string[] args)
         {
             bool created;
             using (var mtx = new Mutex(true, @"Local\LiveStore_SingleInstance", out created))
             {
-                if (!created) { MessageBox.Show("O LiveStore já está rodando (ícone perto do relógio).", "LiveStore"); return; }
+                if (!created)
+                {
+                    // já existe um LiveStore rodando: pede para ele abrir o painel e sai
+                    try { using (var ev = EventWaitHandle.OpenExisting(ShowEventName)) ev.Set(); }
+                    catch { MessageBox.Show("O LiveStore já está rodando (ícone perto do relógio).", "LiveStore"); }
+                    return;
+                }
                 var marker = Path.Combine(App.Data, ".iniciado");
                 Directory.CreateDirectory(App.Data);
                 ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
