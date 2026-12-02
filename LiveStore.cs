@@ -1304,17 +1304,23 @@ try {
             return icon;
         }
 
-        static Icon MakeIcon(Color color)
+        // ícone sempre roxo (marca do app); o estado aparece só como bolinha no canto
+        static Icon MakeIcon(Color status)
         {
             using (var bmp = new Bitmap(32, 32))
             {
                 using (var g = Graphics.FromImage(bmp))
                 using (var shape = Ui.Rounded(new Rectangle(1, 1, 30, 30), 9))
-                using (var brush = new SolidBrush(color))
+                using (var brush = new SolidBrush(Ui.Accent))
                 {
                     g.SmoothingMode = SmoothingMode.AntiAlias;
                     g.FillPath(brush, shape);
-                    g.FillPolygon(Brushes.White, new[] { new Point(12, 8), new Point(24, 16), new Point(12, 24) });
+                    g.FillPolygon(Brushes.White, new[] { new Point(11, 8), new Point(23, 16), new Point(11, 24) });
+                    if (status.ToArgb() != Ui.Accent.ToArgb())
+                    {
+                        using (var ring = new SolidBrush(Color.FromArgb(14, 14, 16))) g.FillEllipse(ring, 17, 17, 15, 15);
+                        using (var dot = new SolidBrush(status)) g.FillEllipse(dot, 19, 19, 11, 11);
+                    }
                 }
                 var handle = bmp.GetHicon();
                 try
