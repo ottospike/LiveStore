@@ -290,6 +290,16 @@ namespace LiveStore
             throw new Exception("Chrome ou Edge não encontrado. Defina \"navegador\" no config.json.");
         }
 
+        // Janela de login SEM porta de depuração e sem flags estranhas: a Twitch bloqueia login em navegador controlado.
+        public static Process LaunchPlain(string url, string customExe)
+        {
+            Directory.CreateDirectory(App.Profile);
+            var args = "--user-data-dir=\"" + App.Profile + "\" --no-first-run --no-default-browser-check --app=" + url + " --window-size=520,760";
+            var p = Process.Start(new ProcessStartInfo(FindExe(customExe), args) { UseShellExecute = false });
+            Job.Add(p);
+            return p;
+        }
+
         public static Browser Launch(bool headless, string url, string customExe)
         {
             Directory.CreateDirectory(App.Profile);
@@ -457,6 +467,17 @@ try {
   localStorage.setItem('video-quality', JSON.stringify({ default: '160p30' }));
   localStorage.setItem('mature', 'true');
   localStorage.setItem('video-muted', JSON.stringify({ default: true }));
+} catch (e) {}
+try {
+  // modo leve: esconde as mensagens do chat (o chat continua conectado e o botão de bônus continua visível)
+  var css = '.chat-scrollable-area__message-container, .chat-line__message, .chat-line__status, .chat-paused-footer,' +
+            '.community-highlight-stack__card, .channel-leaderboard, [data-a-target=""right-column__channel-info""] img { display: none !important; }' +
+            '* { animation: none !important; transition: none !important; }';
+  var addCss = function () {
+    if (!document.head) { setTimeout(addCss, 200); return; }
+    var st = document.createElement('style'); st.textContent = css; document.head.appendChild(st);
+  };
+  addCss();
 } catch (e) {}
 try {
   Object.defineProperty(document, 'hidden', { get: function () { return false; } });
@@ -726,18 +747,37 @@ try {
                 try
                 {
                     CloseBrowser();
-                    App.Log("Abrindo janela da Twitch. Entre na sua conta; ela fecha sozinha quando der certo.");
-                    using (var b = Browser.Launch(false, "https://www.twitch.tv/login", cfg.Navegador))
+                    App.Log("Abrindo janela da Twitch. Entre na sua conta; ela fecha sozinha quando o login terminar (ou feche você mesmo).");
+                    using (var p = Browser.LaunchPlain("https://www.twitch.tv/login", cfg.Navegador))
                     {
-                        var had = b.GetAuth();
-                        if (had != null) App.Log("Já conectado como " + had[1] + ". Pode fechar a janela.");
-                        for (int i = 0; i < 900 && !stop && !b.Cdp.Closed; i++)
+                        // sem controlar a janela: só observa o título. Na página de login ele contém "Log In"/"Entrar";
+                        // depois do login a Twitch redireciona para a home e o título vira só "Twitch".
+                        bool sawLoginPage = false, done = false;
+                        var sw = Stopwatch.StartNew();
+                        while (!stop && !p.HasExited && sw.Elapsed.TotalMinutes < 15)
                         {
-                            string[] a = null;
-                            try { a = b.GetAuth(); } catch { }
-                            if (a != null && had == null) { App.Log("Conectado como " + a[1] + "."); Thread.Sleep(1500); break; }
                             Thread.Sleep(1000);
+                            string title = "";
+                            try { p.Refresh(); title = p.MainWindowTitle ?? ""; } catch { }
+                            var tl = title.ToLowerInvariant();
+                            bool loginPage = tl.Contains("log in") || tl.Contains("login") || tl.Contains("entrar") || tl.Contains("sign up") || tl.Contains("cadastr");
+                            if (loginPage) sawLoginPage = true;
+                            else if (sawLoginPage && tl.Contains("twitch")) { done = true; break; }
                         }
+                        if (done) { App.Log("Login detectado. Salvando a sessão..."); Thread.Sleep(3000); }
+                        if (!p.HasExited)
+                        {
+                            try { p.CloseMainWindow(); } catch { }  // fechamento normal: o Chrome grava os cookies
+                            if (!p.WaitForExit(8000)) try { p.Kill(); } catch { }
+                        }
+                    }
+                    Thread.Sleep(1000);
+                    // confere de verdade pelo navegador invisível
+                    using (var b = Browser.Launch(true, null, cfg.Navegador))
+                    {
+                        var a = b.GetAuth();
+                        if (a != null) { App.Log("Conectado como " + a[1] + "."); lock (L) Account = a[1]; }
+                        else App.Log("Login não concluído. Tente \"Entrar na Twitch\" de novo.");
                     }
                 }
                 finally { lock (L) { NeedLogin = false; LoggingIn = false; } }
@@ -1529,7 +1569,6 @@ try {
 
             Columns.Add("Canal");
             Columns.Add("Viewers", 70, HorizontalAlignment.Right);
-            Columns.Add("Jogo");
             Columns.Add("Título");
             DrawSubItem += PaintCell;
             SelectedIndexChanged += (s, e) => Invalidate();
@@ -1557,7 +1596,7 @@ try {
                 foreach (var partner in partners)
                 {
                     var item = new ListViewItem(new[] { partner.Nome, partner.Viewers.ToString("N0", ViewerCulture),
-                        partner.Game ?? "", partner.Title }) { Tag = partner.Login };
+                        partner.Title }) { Tag = partner.Login };
                     Items.Add(item);
                     if (selected != null && partner.Login == selected) item.Selected = true;
                 }
@@ -1631,22 +1670,19 @@ try {
 
         void ResizeColumns()
         {
-            if (!IsHandleCreated || Columns.Count != 4) return;
+            if (!IsHandleCreated || Columns.Count != 3) return;
 
             int width = Math.Max(0, ClientSize.Width - SystemInformation.VerticalScrollBarWidth);
             int channel = Math.Min(180, width / 4);
             int viewers = Math.Min(78, width / 5);
-            int game = Math.Min(90, width / 5);
-            int title = width - channel - viewers - game;
-            if (Columns[0].Width == channel && Columns[1].Width == viewers &&
-                Columns[2].Width == game && Columns[3].Width == title) return;
+            int title = width - channel - viewers;
+            if (Columns[0].Width == channel && Columns[1].Width == viewers && Columns[2].Width == title) return;
 
             // Shrink the title first so intermediate widths fit as the other columns grow.
-            if (Columns[3].Width > title) Columns[3].Width = title;
+            if (Columns[2].Width > title) Columns[2].Width = title;
             Columns[0].Width = channel;
             Columns[1].Width = viewers;
-            Columns[2].Width = game;
-            Columns[3].Width = title;
+            Columns[2].Width = title;
             if (header != null) header.Invalidate();
         }
 
