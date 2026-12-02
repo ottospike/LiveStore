@@ -798,7 +798,7 @@ try {
             Text = "LiveStore — RubinOT Live Coins";
             AutoScaleDimensions = new SizeF(96f, 96f);
             AutoScaleMode = AutoScaleMode.Dpi;
-            ClientSize = new Size(810, 650);
+            ClientSize = new Size(810, 690);
             StartPosition = FormStartPosition.CenterScreen;
             BackColor = Ui.Background;
             ForeColor = Ui.Text;
@@ -807,16 +807,16 @@ try {
             DoubleBuffered = true;
 
             layout.Dock = DockStyle.Fill;
-            layout.Padding = new Padding(16, 10, 16, 10);
+            layout.Padding = new Padding(16, 8, 16, 8);
             layout.ColumnCount = 1;
             layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             layout.RowCount = 6;
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 68));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 143));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 47));
-            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 53));
-            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 47));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 44));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 60));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 113));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 43));
+            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 86));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
 
             var header = Grid(new[] { 73f, 27f }, 32, 22);
             header.Padding = new Padding(2, 0, 2, 0);
@@ -828,7 +828,7 @@ try {
             header.SetRowSpan(status, 2);
             layout.Controls.Add(header, 0, 0);
 
-            var now = Card(new[] { 73f, 27f }, 21, 34, 22, 0);
+            var now = Card(new[] { 73f, 27f }, 20, 30, 20, 19);
             channel.Font = OwnFont("Segoe UI", 18f, FontStyle.Bold);
             now.Controls.Add(Heading("Agora"), 0, 0);
             now.Controls.Add(channel, 0, 1);
@@ -863,7 +863,7 @@ try {
             }), 8, 0);
             layout.Controls.Add(actions, 0, 2);
 
-            var liveCard = Card(new[] { 73f, 27f }, 30, 23, 0);
+            var liveCard = Card(new[] { 20f, 53f, 27f }, 30, 24, 0);
             liveCard.Controls.Add(Heading("Ao vivo agora"), 0, 0);
             var auto = Button(new UiButton(), "Voltar ao automático", (s, a) =>
             {
@@ -871,10 +871,9 @@ try {
                 App.Log("Modo automático.");
                 eng.WakeNow();
             });
-            liveCard.Controls.Add(auto, 1, 0);
+            liveCard.Controls.Add(auto, 2, 0);
             var hint = Ui.Label("Clique duas vezes em um canal para fixá-lo.", Ui.Muted);
-            liveCard.Controls.Add(hint, 0, 1);
-            liveCard.SetColumnSpan(hint, 2);
+            liveCard.Controls.Add(hint, 1, 0);
             lives.AccessibleName = "Parceiros ao vivo";
             lives.DoubleClick += (s, a) =>
             {
@@ -884,8 +883,11 @@ try {
                 App.Log("Canal fixado manualmente: " + selected);
                 eng.WakeNow();
             };
+            var liveHeader = lives.CreateHeader();
+            liveCard.Controls.Add(liveHeader, 0, 1);
+            liveCard.SetColumnSpan(liveHeader, 3);
             liveCard.Controls.Add(lives, 0, 2);
-            liveCard.SetColumnSpan(lives, 2);
+            liveCard.SetColumnSpan(lives, 3);
             layout.Controls.Add(liveCard, 0, 3);
 
             var lower = Grid(new[] { 43f, 57f }, 0);
@@ -1456,8 +1458,18 @@ try {
 
     sealed class LiveList : ListView
     {
+        static readonly CultureInfo ViewerCulture = CultureInfo.GetCultureInfo("pt-BR");
+        static readonly Color AlternateRow = Color.FromArgb(21, 21, 25), HoverRow = Color.FromArgb(36, 36, 43);
         static readonly Color SelectedRow = Color.FromArgb(57, 57, 65), SelectedCurrent = Color.FromArgb(83, 47, 127);
+        readonly ImageList rowImages = new ImageList();
+        readonly Bitmap rowSpacer = new Bitmap(1, 26);
+        Control header;
+        Font currentFont;
         string current;
+        int hovered = -1;
+
+        [DllImport("uxtheme.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        static extern int SetWindowTheme(IntPtr hwnd, string subAppName, string subIdList);
 
         public LiveList()
         {
@@ -1467,18 +1479,36 @@ try {
             ForeColor = Ui.Text;
             BorderStyle = BorderStyle.None;
             View = View.Details;
-            HeaderStyle = ColumnHeaderStyle.Nonclickable;
+            HeaderStyle = ColumnHeaderStyle.None;
             FullRowSelect = true;
             MultiSelect = false;
             HideSelection = false;
             OwnerDraw = true;
             DoubleBuffered = true;
+
+            rowImages.ColorDepth = ColorDepth.Depth32Bit;
+            rowImages.ImageSize = rowSpacer.Size;
+            rowImages.Images.Add(rowSpacer);
+            SmallImageList = rowImages;
+
             Columns.Add("Canal");
             Columns.Add("Viewers", 70, HorizontalAlignment.Right);
+            Columns.Add("Jogo");
             Columns.Add("Título");
-            DrawColumnHeader += PaintHeader;
             DrawSubItem += PaintCell;
             SelectedIndexChanged += (s, e) => Invalidate();
+        }
+
+        public Control CreateHeader()
+        {
+            // A managed header also paints the area above the reserved scrollbar space.
+            header = new Label
+            {
+                Dock = DockStyle.Fill, Margin = Padding.Empty, BackColor = Ui.Button,
+                AccessibleName = "Canal, Viewers, Jogo, Título"
+            };
+            header.Paint += PaintHeader;
+            return header;
         }
 
         public void ReplaceRows(List<Partner> partners)
@@ -1490,13 +1520,16 @@ try {
                 Items.Clear();
                 foreach (var partner in partners)
                 {
-                    var item = new ListViewItem(new[] { partner.Nome, partner.Viewers.ToString(), partner.Title }) { Tag = partner.Login };
+                    var item = new ListViewItem(new[] { partner.Nome, partner.Viewers.ToString("N0", ViewerCulture),
+                        partner.Game ?? "", partner.Title }) { Tag = partner.Login };
                     Items.Add(item);
                     if (selected != null && partner.Login == selected) item.Selected = true;
                 }
+                ResizeColumns();
             }
             finally { EndUpdate(); }
             ResizeColumns();
+            if (hovered >= 0) UpdateHover(PointToClient(Cursor.Position));
         }
 
         public void SetCurrent(string login)
@@ -1515,44 +1548,122 @@ try {
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
+            try { SetWindowTheme(Handle, "DarkMode_Explorer", null); }
+            catch (DllNotFoundException) { }
+            catch (EntryPointNotFoundException) { }
             ResizeColumns();
+        }
+
+        protected override void OnFontChanged(EventArgs e)
+        {
+            if (currentFont != null) currentFont.Dispose();
+            currentFont = null;
+            base.OnFontChanged(e);
+            if (header != null) header.Invalidate();
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            UpdateHover(e.Location);
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            SetHovered(-1);
+        }
+
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            base.OnMouseWheel(e);
+            UpdateHover(e.Location);
+        }
+
+        void UpdateHover(Point location)
+        {
+            var item = ClientRectangle.Contains(location) ? GetItemAt(location.X, location.Y) : null;
+            SetHovered(item == null ? -1 : item.Index);
+        }
+
+        void SetHovered(int index)
+        {
+            if (hovered == index) return;
+            hovered = index;
+            Invalidate();
         }
 
         void ResizeColumns()
         {
-            if (!IsHandleCreated || Columns.Count != 3 || ClientSize.Width < 3) return;
-            int width = ClientSize.Width;
-            int channel = width * 30 / 100;
-            int viewers = Math.Min(70, width - channel);
-            int title = width - channel - viewers;
-            if (Columns[0].Width != channel) Columns[0].Width = channel;
-            if (Columns[1].Width != viewers) Columns[1].Width = viewers;
-            if (Columns[2].Width != title) Columns[2].Width = title;
+            if (!IsHandleCreated || Columns.Count != 4) return;
+
+            int width = Math.Max(0, ClientSize.Width - SystemInformation.VerticalScrollBarWidth);
+            int channel = Math.Min(180, width / 4);
+            int viewers = Math.Min(78, width / 5);
+            int game = Math.Min(90, width / 5);
+            int title = width - channel - viewers - game;
+            if (Columns[0].Width == channel && Columns[1].Width == viewers &&
+                Columns[2].Width == game && Columns[3].Width == title) return;
+
+            // Shrink the title first so intermediate widths fit as the other columns grow.
+            if (Columns[3].Width > title) Columns[3].Width = title;
+            Columns[0].Width = channel;
+            Columns[1].Width = viewers;
+            Columns[2].Width = game;
+            Columns[3].Width = title;
+            if (header != null) header.Invalidate();
         }
 
-        void PaintHeader(object sender, DrawListViewColumnHeaderEventArgs e)
+        void PaintHeader(object sender, PaintEventArgs e)
         {
-            using (var fill = new SolidBrush(Ui.Button)) e.Graphics.FillRectangle(fill, e.Bounds);
-            DrawCellText(e.Graphics, e.Bounds, e.Header.Text, Ui.Muted, e.ColumnIndex == 1);
+            int x = 0;
+            foreach (ColumnHeader column in Columns)
+            {
+                int width = column.Width;
+                var bounds = new Rectangle(x, 0, width, header.ClientSize.Height);
+                DrawCellText(e.Graphics, bounds, column.Text, Font, Ui.Muted, column.TextAlign == HorizontalAlignment.Right);
+                x += width;
+            }
         }
 
         void PaintCell(object sender, DrawListViewSubItemEventArgs e)
         {
             bool live = current != null && current == (string)e.Item.Tag;
-            var color = e.Item.Selected ? (live ? SelectedCurrent : SelectedRow) : (live ? Ui.PurpleDark : Ui.Inset);
-            using (var fill = new SolidBrush(color)) e.Graphics.FillRectangle(fill, e.Bounds);
+            var color = e.ItemIndex % 2 == 0 ? Ui.Inset : AlternateRow;
+            if (live) color = Ui.PurpleDark;
+            if (e.ItemIndex == hovered) color = live ? SelectedCurrent : HoverRow;
+            if (e.Item.Selected) color = live ? SelectedCurrent : SelectedRow;
+
+            var bounds = e.Bounds;
+            bounds.Width = e.Header.Width;
+            using (var fill = new SolidBrush(color)) e.Graphics.FillRectangle(fill, bounds);
             if (live && e.ColumnIndex == 0)
                 using (var marker = new SolidBrush(Ui.Accent))
-                    e.Graphics.FillRectangle(marker, e.Bounds.X, e.Bounds.Y, Math.Max(2, Font.Height / 5), e.Bounds.Height);
-            DrawCellText(e.Graphics, e.Bounds, e.SubItem.Text, live ? Ui.Lavender : Ui.Text, e.ColumnIndex == 1);
+                    e.Graphics.FillRectangle(marker, bounds.X, bounds.Y, Math.Max(2, Font.Height / 5), bounds.Height);
+
+            if (live && currentFont == null) currentFont = new Font(Font, FontStyle.Bold);
+            DrawCellText(e.Graphics, bounds, e.SubItem.Text, live ? currentFont : Font,
+                live ? Ui.Lavender : Ui.Text, e.Header.TextAlign == HorizontalAlignment.Right);
         }
 
-        void DrawCellText(Graphics graphics, Rectangle bounds, string text, Color color, bool right)
+        static void DrawCellText(Graphics graphics, Rectangle bounds, string text, Font font, Color color, bool right)
         {
-            bounds.Inflate(-Font.Height / 2, 0);
+            bounds.Inflate(-7, 0);
             if (bounds.Width < 1) return;
             var flags = TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix;
-            TextRenderer.DrawText(graphics, text, Font, bounds, color, flags | (right ? TextFormatFlags.Right : TextFormatFlags.Left));
+            TextRenderer.DrawText(graphics, text, font, bounds, color, flags | (right ? TextFormatFlags.Right : TextFormatFlags.Left));
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            base.Dispose(disposing);
+            if (disposing)
+            {
+                rowImages.Dispose();
+                rowSpacer.Dispose();
+                if (currentFont != null) currentFont.Dispose();
+                currentFont = null;
+            }
         }
     }
 
