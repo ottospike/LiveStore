@@ -813,13 +813,54 @@ try {
     // ───────────────────────── Atualização (sempre pergunta; só instala .exe assinado pela chave do autor) ─────────────────────────
     static class Updater
     {
-        public const string Version = "1.3";
+        public const string Version = "1.4";
         const string Repo = "ottospike/LiveStore";
         const string Api = "https://api.github.com/repos/" + Repo + "/releases/latest";
         const string Page = "https://github.com/" + Repo + "/releases/latest";
         // Chave PÚBLICA do autor. Só confere assinaturas; a chave privada nunca sai do PC do autor.
         const string PublicKey = "<RSAKeyValue><Modulus>tBhBJD9jK1WMaF2tKWirPtIM09cA/IVld8rdWdH5Cv9hxkxU8F4/H3414XpMPIZK+tRb5tawyfxg2BOF7SVfVxqOL8hyoYFuqpu2sQmwzrLLFTT72z5ddeptIYSDBd6XzPSfUzHvdoUJABKYjQY96pmV2+tbv+wQKiECuzOFHuJUXR46m34FiniQmWMt5D59xbYjsADPsMCDpwaUteJBK0puddd8HR0r2BWURgxOJ0Wo7mXPqMsEJE8P/OgabR3WTkLktWygLzL2ESPbnsGaybt4mi6dhBr8FjwCdIRT6EpnQVt3f6ybID4WChvSW9jPBNscl90OiiixzTIQPS4SYy5lii3WTEbe6UnB27HwrrqMA05ERJ1SmmZgMcIZ1kyWUOwrLqyeywygJ76tYZOLzL33XA2UIxxlZYcLG+L5RKI5dTFhphA2/O1K86LWZw0HiQRohPBy9KGmoeZbLbTWk8t4pfWA26722W4JnjXfselgtys7H+vGzDz0Z2tz6WUB</Modulus><Exponent>AQAB</Exponent></RSAKeyValue>";
         public static Action QuitApp; // definido pela bandeja: encerra o app de forma limpa
+        public static volatile string Available;   // versão nova encontrada pela checagem automática
+        static volatile bool installing;
+
+        static string FetchLatestTag()
+        {
+            var req = (HttpWebRequest)WebRequest.Create(Api);
+            req.UserAgent = "LiveStore";
+            req.Accept = "application/vnd.github+json";
+            req.Timeout = 10000; req.ReadWriteTimeout = 10000;
+            using (var r = req.GetResponse())
+            using (var sr = new StreamReader(r.GetResponseStream(), Encoding.UTF8))
+                return Json.Str(Json.Parse(sr.ReadToEnd()), "tag_name");
+        }
+
+        static bool ValidTag(string tag)
+        {
+            return !string.IsNullOrEmpty(tag) && tag.All(c => char.IsDigit(c) || c == '.' || c == 'v' || c == 'V') && Parse(tag) != null;
+        }
+
+        // checagem em segundo plano: não mostra nada se não houver versão nova
+        public static void AutoCheck(Control ui, Action<string> found)
+        {
+            Task.Run(() =>
+            {
+                try
+                {
+                    var tag = FetchLatestTag();
+                    if (ValidTag(tag) && Parse(tag) > Parse(Version))
+                    {
+                        Available = tag;
+                        ui.BeginInvoke(new Action(() => found(tag)));
+                    }
+                }
+                catch { } // sem internet etc.: tenta de novo na próxima checagem
+            });
+        }
+
+        public static void InstallAvailable(Control ui)
+        {
+            if (Available != null) Install(ui, Available);
+        }
 
         static System.Version Parse(string tag)
         {
@@ -909,6 +950,8 @@ try {
 
         static void Install(Control ui, string tag)
         {
+            if (installing) return;
+            installing = true;
             App.Log("Baixando " + tag + "...");
             var prog = new UpdateProgress(tag);
             prog.Show();
@@ -944,6 +987,7 @@ try {
                     prog.Close();
                     if (fail != null)
                     {
+                        installing = false;
                         App.Log("Atualização falhou: " + fail);
                         var r = MessageBox.Show("Não foi possível atualizar: " + fail + "\n\nAbrir a página de download?", "LiveStore", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
                         if (r == DialogResult.Yes) Process.Start(Page);
@@ -1030,6 +1074,15 @@ try {
         static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
 
         public event EventHandler HiddenToTray;
+
+        UiButton upd;
+
+        public void ShowUpdate(string tag)
+        {
+            upd.Text = "Atualizar p/ " + tag;
+            upd.Primary = true;
+            upd.Visible = true;
+        }
 
         public Panel(Engine engine, Icon icon)
         {
@@ -1176,8 +1229,9 @@ try {
             footer.Controls.Add(start, 0, 0);
             var config = Button(new UiButton(), "Config", (s, a) => Process.Start(Path.Combine(Environment.SystemDirectory, "notepad.exe"), "\"" + App.ConfigFile + "\""));
             config.Margin = new Padding(0, 0, 8, 0);
-            var upd = Button(new UiButton(), "Atualizações", (s, a) => Updater.Check(this));
+            upd = Button(new UiButton(), "Atualizar", (s, a) => Updater.InstallAvailable(this));
             upd.Margin = new Padding(0, 0, 8, 0);
+            upd.Visible = false; // só aparece quando existe versão nova
             footer.Controls.Add(upd, 1, 0);
             footer.Controls.Add(config, 2, 0);
             var folder = Button(new UiButton(), "Pasta", (s, a) => Process.Start(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"), "\"" + App.Data + "\""));
@@ -1447,24 +1501,52 @@ try {
             tray.MouseClick += (s, a) => { if (a.Button == MouseButtons.Left) ShowPanel(); }; // clique simples também abre
             tray.BalloonTipClicked += (s, a) =>
             {
-                if (lastNoticeKind == "login") eng.RequestLogin(); else ShowPanel();
+                if (lastNoticeKind == "login") eng.RequestLogin();
+                else if (lastNoticeKind == "update") Updater.InstallAvailable(panel);
+                else ShowPanel();
             };
             Update();
             tray.Visible = true;
             Updater.QuitApp = Quit;
+            updTimer.Tick += (s, a) => AutoUpdateTick();
+            updTimer.Start();
             eng.Start();
             timer.Tick += (s, a) => Update();
             timer.Start();
             if (!startHidden) ShowPanel();
         }
 
+        [DllImport("user32.dll")]
+        static extern bool ShowWindow(IntPtr hWnd, int cmd);
+
         void ShowPanel()
         {
-            panel.WindowState = FormWindowState.Normal;
             panel.UpdateView(Take());
             panel.Show();
+            // o painel foi escondido minimizado: restaura de verdade (senão fica fora da tela, "tela preta")
+            if (panel.WindowState == FormWindowState.Minimized) panel.WindowState = FormWindowState.Normal;
+            ShowWindow(panel.Handle, 9); // SW_RESTORE
+            panel.PerformLayout();
+            panel.Refresh();
             panel.BringToFront();
             panel.Activate();
+        }
+
+        // procura atualização sozinho: 20 s depois de abrir e depois a cada 6 h
+        readonly System.Windows.Forms.Timer updTimer = new System.Windows.Forms.Timer { Interval = 20000 };
+        string notifiedTag;
+
+        void AutoUpdateTick()
+        {
+            updTimer.Interval = 6 * 60 * 60 * 1000;
+            Updater.AutoCheck(panel, tag =>
+            {
+                panel.ShowUpdate(tag);
+                if (notifiedTag == tag) return;
+                notifiedTag = tag;
+                App.Log("Atualização disponível: " + tag + ". Clique em \"Atualizar\" no painel.");
+                App.Notify("update", "Atualização disponível: " + tag, "Clique aqui para atualizar o LiveStore (leva poucos segundos; seu login continua salvo).");
+            });
         }
 
         void Quit()
