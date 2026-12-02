@@ -57,6 +57,9 @@ namespace LiveStore
         public static readonly string ConfigFile = Path.Combine(Data, "config.json");
         static readonly object logLock = new object();
         public static readonly ConcurrentQueue<string> UiLog = new ConcurrentQueue<string>();
+        // notificações do Windows: { tipo, título, texto } — tipo "login" faz o clique abrir o login
+        public static readonly ConcurrentQueue<string[]> Notices = new ConcurrentQueue<string[]>();
+        public static void Notify(string kind, string title, string text) { Notices.Enqueue(new[] { kind, title, text }); }
 
         public static void Log(string msg)
         {
@@ -533,7 +536,10 @@ try {
             }
         }
         int errors;
-        bool netDown;
+        bool netDown, netNotified;
+        DateTime netDownSince;
+        readonly List<DateTime> launches = new List<DateTime>();
+        DateTime lastCrashNotice = DateTime.MinValue;
 
         void CloseBrowser()
         {
@@ -547,6 +553,14 @@ try {
         {
             if (br != null && !br.Cdp.Closed) return;
             CloseBrowser();
+            // navegador reiniciando sem parar? avisa (no máximo 1x por hora)
+            launches.Add(DateTime.Now);
+            launches.RemoveAll(d => (DateTime.Now - d).TotalMinutes > 15);
+            if (launches.Count >= 4 && (DateTime.Now - lastCrashNotice).TotalHours >= 1)
+            {
+                lastCrashNotice = DateTime.Now;
+                App.Notify("info", "LiveStore com problemas", "O navegador reiniciou " + launches.Count + " vezes em 15 min. Abra o painel e veja o registro.");
+            }
             br = Browser.Launch(true, null, cfg.Navegador);
             try { SetupBrowser(); }
             catch { CloseBrowser(); throw; } // nunca fica com navegador "meio pronto"
@@ -560,6 +574,7 @@ try {
                 CloseBrowser();
                 lock (L) NeedLogin = true;
                 App.Log("Não conectado na Twitch. Clique em \"Entrar na Twitch\".");
+                App.Notify("login", "Conta da Twitch não conectada", "Clique aqui para entrar na sua conta e começar a assistir.");
                 return;
             }
             lock (L) { NeedLogin = false; Account = auth[1]; }
@@ -601,16 +616,20 @@ try {
             lock (L) { paused = Paused; needLogin = NeedLogin; forced = Forced; cur = Current; }
 
             if (paused) { if (br != null) { CloseBrowser(); App.Log("Pausado. Navegador fechado."); } return; }
-            if (needLogin) return;
-
-            EnsureBrowser();
-            if (br == null) return;
+            if (!needLogin) EnsureBrowser();
+            if (br == null)
+            {
+                // sem login não abre navegador, mas mostra no painel quem está ao vivo
+                try { var l = Twitch.FetchLive(cfg); lock (L) { Lives = l; LastCheck = DateTime.Now; } } catch { }
+                return;
+            }
 
             // sessão ainda válida? (a Twitch pode deslogar a conta a qualquer momento)
             var auth = br.GetAuth();
             if (auth == null)
             {
                 App.Log("A sessão da Twitch expirou. Clique em \"Entrar na Twitch\" de novo.");
+                App.Notify("login", "Conta da Twitch desconectada", "A sessão expirou ou você saiu da conta. Clique aqui para entrar de novo.");
                 CloseBrowser();
                 lock (L) NeedLogin = true;
                 return;
@@ -620,13 +639,24 @@ try {
             try { lives = Twitch.FetchLive(cfg); }
             catch (WebException e)
             {
-                if (!netDown) App.Log("Sem conexão com a Twitch (" + e.Message + "). Tentando de novo a cada 20 s...");
+                if (!netDown) { App.Log("Sem conexão com a Twitch (" + e.Message + "). Tentando de novo a cada 20 s..."); netDownSince = DateTime.Now; }
                 netDown = true;
+                if (!netNotified && (DateTime.Now - netDownSince).TotalMinutes >= 2)
+                {
+                    netNotified = true;
+                    App.Notify("info", "LiveStore sem conexão", "Não consigo falar com a Twitch há 2 minutos. Vou continuar tentando sozinho.");
+                }
                 lock (L) LastError = "sem conexão com a Twitch";
                 return;
             }
             bool recovered = netDown;
-            if (netDown) { netDown = false; App.Log("Conexão com a Twitch restabelecida."); }
+            if (netDown)
+            {
+                netDown = false;
+                App.Log("Conexão com a Twitch restabelecida.");
+                if (netNotified) App.Notify("info", "LiveStore reconectado", "A conexão com a Twitch voltou. Voltando a assistir.");
+                netNotified = false;
+            }
             lock (L) { Lives = lives; LastCheck = DateTime.Now; }
 
             var alvo = Choose(lives, cur == null ? null : cur.Login, forced);
@@ -741,126 +771,350 @@ try {
     class Panel : Form
     {
         readonly Engine eng;
-        readonly Label lblConta = new Label(), lblStatus = new Label(), lblVideo = new Label(), lblInfo = new Label();
-        readonly Button btnLogin = new Button(), btnPause = new Button(), btnCheck = new Button(), btnPrint = new Button(), btnOpen = new Button();
-        readonly Button btnAuto = new Button(), btnCfg = new Button(), btnLog = new Button();
-        readonly CheckBox chkStart = new CheckBox();
-        readonly ListView lv = new ListView();
-        readonly PictureBox pic = new PictureBox();
-        readonly TextBox txtLog = new TextBox();
+        readonly TableLayoutPanel layout = new TableLayoutPanel();
+        readonly Label account = Ui.Label("", Ui.Muted), channel = Ui.Label("", Ui.Text), details = Ui.Label("", Ui.Muted);
+        readonly Label video = Ui.Label("", Ui.Muted), bonus = Ui.Label("", Ui.Text), points = Ui.Label("", Ui.Text), checkedAt = Ui.Label("", Ui.Text);
+        readonly UiPill status = new UiPill(), pinned = new UiPill();
+        readonly UiButton login = new UiButton(), pause = new UiButton(), print = new UiButton(), open = new UiButton();
+        readonly CheckBox start = new CheckBox();
+        readonly LiveList lives = new LiveList();
+        readonly PictureBox preview = new PictureBox();
+        readonly RichTextBox log = new RichTextBox();
+        readonly ToolTip tips = new ToolTip();
+        readonly List<Font> fonts = new List<Font>();
+        readonly object screenshotLock = new object();
+        Image pendingImage;
+        bool closing;
         DateTime lastListUpdate;
-        Font boldFont;
 
-        public Panel(Engine e)
+        [DllImport("dwmapi.dll")]
+        static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
+
+        public event EventHandler HiddenToTray;
+
+        public Panel(Engine engine, Icon icon)
         {
-            eng = e;
+            eng = engine;
             Text = "LiveStore — RubinOT Live Coins";
-            AutoScaleMode = AutoScaleMode.Dpi;
             AutoScaleDimensions = new SizeF(96f, 96f);
-            ClientSize = new Size(560, 650);
-            FormBorderStyle = FormBorderStyle.FixedSingle;
-            MaximizeBox = false;
-            Font = new Font("Segoe UI", 9f);
-            Icon = TrayApp.MakeIcon(Color.FromArgb(145, 70, 255));
+            AutoScaleMode = AutoScaleMode.Dpi;
+            ClientSize = new Size(810, 650);
             StartPosition = FormStartPosition.CenterScreen;
+            BackColor = Ui.Background;
+            ForeColor = Ui.Text;
+            Font = OwnFont("Segoe UI", 9f, FontStyle.Regular);
+            Icon = icon;
+            DoubleBuffered = true;
 
-            Place(lblConta, 10, 8, 540, 20); lblConta.Font = new Font("Segoe UI", 10f, FontStyle.Bold);
-            Place(lblStatus, 10, 30, 540, 20);
-            Place(lblVideo, 10, 50, 540, 20);
-            Place(lblInfo, 10, 70, 540, 20);
+            layout.Dock = DockStyle.Fill;
+            layout.Padding = new Padding(16, 10, 16, 10);
+            layout.ColumnCount = 1;
+            layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            layout.RowCount = 6;
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 68));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 143));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 47));
+            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 53));
+            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 47));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 44));
 
-            Btn(btnLogin, "Entrar na Twitch", 10, 96, 125, (s, a) => eng.RequestLogin());
-            Btn(btnPause, "Pausar", 140, 96, 90, (s, a) => { lock (eng.L) eng.Paused = !eng.Paused; eng.WakeNow(); });
-            Btn(btnCheck, "Verificar agora", 235, 96, 110, (s, a) => eng.WakeNow());
-            Btn(btnPrint, "Print da aba", 350, 96, 95, (s, a) => TakePrint());
-            Btn(btnOpen, "Abrir no navegador", 450, 96, 100, (s, a) =>
+            var header = Grid(new[] { 73f, 27f }, 32, 22);
+            header.Padding = new Padding(2, 0, 2, 0);
+            header.Controls.Add(Heading("LiveStore", 19f), 0, 0);
+            header.Controls.Add(account, 0, 1);
+            status.Margin = new Padding(0, 7, 0, 7);
+            status.Font = OwnFont("Segoe UI", 10f, FontStyle.Bold);
+            header.Controls.Add(status, 1, 0);
+            header.SetRowSpan(status, 2);
+            layout.Controls.Add(header, 0, 0);
+
+            var now = Card(new[] { 73f, 27f }, 21, 34, 22, 0);
+            channel.Font = OwnFont("Segoe UI", 18f, FontStyle.Bold);
+            now.Controls.Add(Heading("Agora"), 0, 0);
+            now.Controls.Add(channel, 0, 1);
+            pinned.Font = OwnFont("Segoe UI", 9f, FontStyle.Bold);
+            pinned.SetTone(Ui.Lavender, Ui.PurpleDark);
+            pinned.Margin = new Padding(8, 3, 0, 3);
+            now.Controls.Add(pinned, 1, 1);
+            now.Controls.Add(details, 0, 2);
+            now.SetColumnSpan(details, 2);
+            var metrics = Grid(new[] { 36f, 16f, 22f, 26f }, 0);
+            metrics.Controls.Add(video, 0, 0);
+            metrics.Controls.Add(bonus, 1, 0);
+            metrics.Controls.Add(points, 2, 0);
+            metrics.Controls.Add(checkedAt, 3, 0);
+            now.Controls.Add(metrics, 0, 3);
+            now.SetColumnSpan(metrics, 2);
+            layout.Controls.Add(now, 0, 1);
+
+            var actions = Grid(new[] { 20f, 20f, 20f, 20f, 20f }, 0);
+            actions.ColumnCount = 9;
+            for (int column = 1; column < actions.ColumnCount; column += 2)
+                actions.ColumnStyles.Insert(column, new ColumnStyle(SizeType.Absolute, 8));
+            actions.Margin = new Padding(0, 0, 0, 9);
+            actions.Controls.Add(Button(login, "Entrar na Twitch", (s, a) => eng.RequestLogin()), 0, 0);
+            actions.Controls.Add(Button(pause, "Pausar", (s, a) => { lock (eng.L) eng.Paused = !eng.Paused; eng.WakeNow(); }), 2, 0);
+            actions.Controls.Add(Button(new UiButton(), "Verificar agora", (s, a) => eng.WakeNow()), 4, 0);
+            actions.Controls.Add(Button(print, "Print da aba", (s, a) => TakePrint()), 6, 0);
+            actions.Controls.Add(Button(open, "Abrir no navegador", (s, a) =>
             {
                 string l = null; lock (eng.L) if (eng.Current != null) l = eng.Current.Login;
                 if (l != null) Process.Start("https://www.twitch.tv/" + l);
-            });
+            }), 8, 0);
+            layout.Controls.Add(actions, 0, 2);
 
-            var lblL = new Label { Text = "Parceiros ao vivo agora (duplo clique = fixar este canal)" };
-            Place(lblL, 10, 134, 540, 18);
-            lv.View = View.Details; lv.FullRowSelect = true; lv.MultiSelect = false; lv.HideSelection = false;
-            lv.Columns.Add("Canal", 140); lv.Columns.Add("Viewers", 60); lv.Columns.Add("Título", 315);
-            Place(lv, 10, 154, 540, 160);
-            lv.DoubleClick += (s, a) =>
+            var liveCard = Card(new[] { 73f, 27f }, 30, 23, 0);
+            liveCard.Controls.Add(Heading("Ao vivo agora"), 0, 0);
+            var auto = Button(new UiButton(), "Voltar ao automático", (s, a) =>
             {
-                if (lv.SelectedItems.Count == 0) return;
-                var login = (string)lv.SelectedItems[0].Tag;
-                lock (eng.L) eng.Forced = login;
-                App.Log("Canal fixado manualmente: " + login);
+                lock (eng.L) eng.Forced = null;
+                App.Log("Modo automático.");
+                eng.WakeNow();
+            });
+            liveCard.Controls.Add(auto, 1, 0);
+            var hint = Ui.Label("Clique duas vezes em um canal para fixá-lo.", Ui.Muted);
+            liveCard.Controls.Add(hint, 0, 1);
+            liveCard.SetColumnSpan(hint, 2);
+            lives.AccessibleName = "Parceiros ao vivo";
+            lives.DoubleClick += (s, a) =>
+            {
+                if (lives.SelectedItems.Count == 0) return;
+                var selected = (string)lives.SelectedItems[0].Tag;
+                lock (eng.L) eng.Forced = selected;
+                App.Log("Canal fixado manualmente: " + selected);
                 eng.WakeNow();
             };
+            liveCard.Controls.Add(lives, 0, 2);
+            liveCard.SetColumnSpan(lives, 2);
+            layout.Controls.Add(liveCard, 0, 3);
 
-            Btn(btnAuto, "Voltar ao automático", 10, 320, 150, (s, a) => { lock (eng.L) eng.Forced = null; App.Log("Modo automático."); eng.WakeNow(); });
-            chkStart.Text = "Iniciar com o Windows"; Place(chkStart, 172, 323, 170, 22);
-            chkStart.Checked = Autostart.Get();
-            chkStart.CheckedChanged += (s, a) => Autostart.Set(chkStart.Checked);
-            Btn(btnCfg, "Config", 380, 320, 80, (s, a) => Process.Start(Path.Combine(Environment.SystemDirectory, "notepad.exe"), "\"" + App.ConfigFile + "\""));
-            Btn(btnLog, "Pasta", 470, 320, 80, (s, a) => Process.Start(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"), "\"" + App.Data + "\""));
+            var lower = Grid(new[] { 43f, 57f }, 0);
+            var screenshotCard = Card(new[] { 100f }, 24, 0);
+            screenshotCard.Margin = new Padding(0, 0, 5, 8);
+            screenshotCard.Controls.Add(Heading("Print da aba"), 0, 0);
+            preview.Dock = DockStyle.Fill;
+            preview.Margin = Padding.Empty;
+            preview.SizeMode = PictureBoxSizeMode.Zoom;
+            preview.BackColor = Ui.Inset;
+            preview.AccessibleName = "Prévia do print da aba";
+            preview.Paint += (s, a) =>
+            {
+                if (preview.Image == null)
+                    TextRenderer.DrawText(a.Graphics, "Nenhum print capturado", Font, preview.ClientRectangle,
+                        Ui.Muted, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+            };
+            screenshotCard.Controls.Add(preview, 0, 1);
+            lower.Controls.Add(screenshotCard, 0, 0);
 
-            pic.SizeMode = PictureBoxSizeMode.Zoom; pic.BorderStyle = BorderStyle.FixedSingle; pic.BackColor = Color.Black;
-            Place(pic, 10, 356, 300, 169);
-            var hint = new Label { Text = "\"Print da aba\" mostra o que o navegador invisível está exibindo agora. Se aparecer a live tocando, está tudo certo.", ForeColor = Color.DimGray };
-            Place(hint, 320, 356, 230, 80);
+            var logCard = Card(new[] { 100f }, 24, 0);
+            logCard.Margin = new Padding(5, 0, 0, 8);
+            logCard.Controls.Add(Heading("Registro de atividade"), 0, 0);
+            log.Dock = DockStyle.Fill;
+            log.Margin = Padding.Empty;
+            log.ReadOnly = true;
+            log.DetectUrls = false;
+            log.ScrollBars = RichTextBoxScrollBars.None;
+            log.BorderStyle = BorderStyle.None;
+            log.BackColor = Ui.Inset;
+            log.ForeColor = Ui.Muted;
+            log.Font = OwnFont("Consolas", 8.5f, FontStyle.Regular);
+            log.AccessibleName = "Registro de atividade";
+            logCard.Controls.Add(log, 0, 1);
+            lower.Controls.Add(logCard, 1, 0);
+            layout.Controls.Add(lower, 0, 4);
 
-            txtLog.Multiline = true; txtLog.ReadOnly = true; txtLog.ScrollBars = ScrollBars.Vertical; txtLog.BackColor = Color.White;
-            txtLog.Font = new Font("Consolas", 8.5f);
-            Place(txtLog, 10, 532, 540, 110);
+            var footer = Grid(new[] { 73f, 14f, 13f }, 0);
+            footer.Padding = new Padding(2, 3, 0, 3);
+            start.Dock = DockStyle.Fill;
+            start.Margin = Padding.Empty;
+            start.Text = "Iniciar com o Windows";
+            start.FlatStyle = FlatStyle.Flat;
+            start.FlatAppearance.CheckedBackColor = Ui.PurpleDark;
+            start.Checked = Autostart.Get();
+            start.Click += (s, a) => Autostart.Set(start.Checked);
+            footer.Controls.Add(start, 0, 0);
+            var config = Button(new UiButton(), "Config", (s, a) => Process.Start(Path.Combine(Environment.SystemDirectory, "notepad.exe"), "\"" + App.ConfigFile + "\""));
+            config.Margin = new Padding(0, 0, 8, 0);
+            footer.Controls.Add(config, 1, 0);
+            var folder = Button(new UiButton(), "Pasta", (s, a) => Process.Start(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"), "\"" + App.Data + "\""));
+            footer.Controls.Add(folder, 2, 0);
+            layout.Controls.Add(footer, 0, 5);
 
-            foreach (var l in File.Exists(App.LogFile) ? File.ReadAllLines(App.LogFile).Reverse().Take(60).Reverse() : new string[0])
-                txtLog.AppendText(l + Environment.NewLine);
-
-            FormClosing += (s, a) => { if (a.CloseReason == CloseReason.UserClosing) { a.Cancel = true; Hide(); } };
+            Controls.Add(layout);
+            foreach (var line in File.Exists(App.LogFile) ? File.ReadAllLines(App.LogFile).Reverse().Take(60).Reverse() : new string[0])
+                log.AppendText(line + Environment.NewLine);
         }
 
-        void Place(Control c, int x, int y, int w, int h) { c.SetBounds(x, y, w, h); Controls.Add(c); }
-        void Btn(Button b, string t, int x, int y, int w, EventHandler h) { b.Text = t; Place(b, x, y, w, 28); b.Click += h; }
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            try
+            {
+                int enabled = 1;
+                if (DwmSetWindowAttribute(Handle, 20, ref enabled, sizeof(int)) != 0)
+                    DwmSetWindowAttribute(Handle, 19, ref enabled, sizeof(int));
+            }
+            catch (DllNotFoundException) { }
+            catch (EntryPointNotFoundException) { }
+        }
+
+        protected override void OnLoad(EventArgs e)
+        {
+            base.OnLoad(e);
+            SizeF dpi = CurrentAutoScaleDimensions;
+            int width = (int)Math.Ceiling(790 * dpi.Width / 96f);
+            int height = (int)Math.Ceiling(585 * dpi.Height / 96f);
+            MinimumSize = SizeFromClientSize(new Size(width, height));
+            var area = Screen.FromControl(this).WorkingArea;
+            if (Width > area.Width || Height > area.Height)
+            {
+                Size = new Size(Math.Min(Width, area.Width), Math.Min(Height, area.Height));
+                Location = new Point(area.Left + (area.Width - Width) / 2, area.Top + (area.Height - Height) / 2);
+            }
+            log.ScrollToCaret();
+        }
+
+        protected override void OnResize(EventArgs e)
+        {
+            base.OnResize(e);
+            if (WindowState == FormWindowState.Minimized) HideToTray();
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            base.OnFormClosing(e);
+            if (e.CloseReason != CloseReason.UserClosing) return;
+            e.Cancel = true;
+            HideToTray();
+        }
+
+        void HideToTray()
+        {
+            if (!Visible) return;
+            Hide();
+            var handler = HiddenToTray;
+            if (handler != null) handler(this, EventArgs.Empty);
+        }
+
+        static TableLayoutPanel Grid(float[] columns, params int[] rows)
+        {
+            var table = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty, ColumnCount = columns.Length, RowCount = rows.Length };
+            foreach (float size in columns) table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, size));
+            foreach (int size in rows)
+                table.RowStyles.Add(size == 0 ? new RowStyle(SizeType.Percent, 100) : new RowStyle(SizeType.Absolute, size));
+            return table;
+        }
+
+        static TableLayoutPanel Card(float[] columns, params int[] rows)
+        {
+            var table = Grid(columns, rows);
+            table.BackColor = Ui.Card;
+            table.Padding = new Padding(12, 8, 12, 8);
+            table.Margin = new Padding(0, 0, 0, 8);
+            return table;
+        }
+
+        Font OwnFont(string family, float size, FontStyle style)
+        {
+            var font = new Font(family, size, style);
+            fonts.Add(font);
+            return font;
+        }
+
+        Label Heading(string text, float size = 10f)
+        {
+            var label = Ui.Label(text, Ui.Text);
+            label.Font = OwnFont("Segoe UI", size, FontStyle.Bold);
+            return label;
+        }
+
+        static UiButton Button(UiButton button, string text, EventHandler click)
+        {
+            button.Text = text;
+            button.Click += click;
+            return button;
+        }
 
         void TakePrint()
         {
-            btnPrint.Enabled = false;
-            eng.RequestScreenshot(img => BeginInvoke(new Action(() =>
+            print.Enabled = false;
+            eng.RequestScreenshot(image =>
             {
-                btnPrint.Enabled = true;
-                if (img == null) { App.Log("Sem aba aberta para tirar print."); return; }
-                var old = pic.Image; pic.Image = img; if (old != null) old.Dispose();
-            })));
+                if (image == null) { App.Log("Sem aba aberta para tirar print."); return; }
+                lock (screenshotLock)
+                {
+                    if (closing) { image.Dispose(); return; }
+                    if (pendingImage != null) pendingImage.Dispose();
+                    pendingImage = image;
+                }
+            });
+        }
+
+        public void UpdatePreview()
+        {
+            Image image;
+            lock (screenshotLock) { image = pendingImage; pendingImage = null; }
+            if (image == null) return;
+            var old = preview.Image;
+            preview.Image = image;
+            if (old != null) old.Dispose();
         }
 
         public void AppendLog(string line)
         {
-            if (txtLog.Lines.Length > 400) txtLog.Lines = txtLog.Lines.Skip(200).ToArray();
-            txtLog.AppendText(line + Environment.NewLine);
+            if (log.Lines.Length > 400) log.Lines = log.Lines.Skip(200).ToArray();
+            log.AppendText(line + Environment.NewLine);
+            log.ScrollToCaret();
         }
 
         public void UpdateView(TrayApp.Snap s)
         {
-            lblConta.Text = "Conta Twitch: " + (s.NeedLogin ? "não conectada" : (s.Account ?? "verificando..."));
-            lblStatus.Text = "Status: " + s.StatusText;
-            lblStatus.ForeColor = s.Color;
-            lblVideo.Text = s.VideoText;
-            lblInfo.Text = "Bônus resgatados: " + s.Bonus + (string.IsNullOrEmpty(s.Saldo) ? "" : "   |   Pontos no canal: " + s.Saldo)
-                         + "   |   Última checagem: " + (s.LastCheck == DateTime.MinValue ? "-" : s.LastCheck.ToString("HH:mm:ss"))
-                         + (s.Forced != null ? "   |   FIXADO: " + s.Forced : "");
-            btnPause.Text = s.Paused ? "Retomar" : "Pausar";
-            btnLogin.Enabled = !s.LoggingIn;
-            btnOpen.Enabled = btnPrint.Enabled = s.Current != null;
-            if (chkStart.Checked != Autostart.Get()) chkStart.Checked = Autostart.Get();
+            account.Text = "Conta Twitch: " + (s.NeedLogin ? "não conectada" : (s.Account ?? "verificando…"));
+            status.Text = s.State;
+            status.SetTone(s.Tone, s.Tint);
+            if (tips.GetToolTip(status) != s.StatusText) tips.SetToolTip(status, s.StatusText);
+            channel.Text = s.Channel ?? "Nenhum canal em exibição";
+            details.Text = s.Channel == null ? "" : s.Game + "  ·  " + s.Viewers + " espectadores  ·  " + s.WatchTime;
+            pinned.Text = s.Forced == null ? "" : "FIXADO · " + s.Forced;
+            pinned.Visible = s.Forced != null;
+            video.Text = s.VideoText;
+            video.ForeColor = s.VideoColor;
+            bonus.Text = "Bônus: " + s.Bonus;
+            points.Text = "Pontos: " + (string.IsNullOrEmpty(s.Saldo) ? "—" : s.Saldo);
+            checkedAt.Text = "Última checagem: " + (s.LastCheck == DateTime.MinValue ? "—" : s.LastCheck.ToString("HH:mm:ss"));
+            pause.Text = s.Paused ? "Retomar" : "Pausar";
+            login.Primary = s.NeedLogin;
+            login.Enabled = !s.LoggingIn;
+            open.Enabled = print.Enabled = s.ChannelLogin != null;
+            start.Checked = Autostart.Get();
 
             if (s.LastCheck != lastListUpdate)
             {
                 lastListUpdate = s.LastCheck;
-                lv.BeginUpdate();
-                lv.Items.Clear();
-                foreach (var p in s.Lives)
+                lives.ReplaceRows(s.Lives);
+            }
+            lives.SetCurrent(s.ChannelLogin);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && !closing)
+            {
+                lock (screenshotLock)
                 {
-                    var it = new ListViewItem(new[] { p.Nome, p.Viewers.ToString(), p.Title }) { Tag = p.Login };
-                    if (s.Current != null && p.Login == s.Current.Login) it.Font = boldFont ?? (boldFont = new Font(lv.Font, FontStyle.Bold));
-                    lv.Items.Add(it);
+                    closing = true;
+                    if (pendingImage != null) { pendingImage.Dispose(); pendingImage = null; }
                 }
-                lv.EndUpdate();
+                var image = preview.Image;
+                preview.Image = null;
+                if (image != null) image.Dispose();
+                tips.Dispose();
+            }
+            base.Dispose(disposing);
+            if (disposing)
+            {
+                foreach (var font in fonts) font.Dispose();
+                fonts.Clear();
             }
         }
     }
@@ -870,22 +1124,28 @@ try {
     {
         public class Snap
         {
-            public string Account, StatusText, VideoText, Saldo, Forced;
-            public Partner Current;
+            public string Account, State, StatusText, ChannelLogin, Channel, Game, WatchTime, VideoText, Saldo, Forced;
             public List<Partner> Lives;
             public DateTime LastCheck;
-            public int Bonus;
+            public int Bonus, Viewers;
             public bool Paused, NeedLogin, LoggingIn;
-            public Color Color;
+            public Color Tone, Tint, VideoColor, IconColor;
         }
 
         readonly Engine eng = new Engine();
         readonly NotifyIcon tray = new NotifyIcon();
-        readonly ToolStripMenuItem miStatus = new ToolStripMenuItem(), miPause = new ToolStripMenuItem("Pausar"), miStart = new ToolStripMenuItem("Iniciar com o Windows");
+        readonly ContextMenuStrip menu = new ContextMenuStrip();
+        readonly ToolStripMenuItem miStatus = new ToolStripMenuItem(), miPause = new ToolStripMenuItem("Pausar");
+        readonly ToolStripMenuItem miStart = new ToolStripMenuItem("Iniciar com o Windows") { CheckOnClick = true };
         readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = 1000 };
         readonly Dictionary<Color, Icon> icons = new Dictionary<Color, Icon>();
-        Panel panel;
-        bool warnedLogin;
+        readonly Font defaultItemFont;
+        readonly Panel panel;
+        bool warnedHidden, disposed;
+        string lastNoticeKind;
+
+        [DllImport("user32.dll")]
+        static extern bool DestroyIcon(IntPtr handle);
 
         public TrayApp(bool startHidden, bool firstRun)
         {
@@ -897,27 +1157,41 @@ try {
                 App.Log("Iniciar com o Windows: " + (r == DialogResult.Yes ? "ativado" : "desativado") + ".");
             }
 
+            menu.Renderer = new UiMenuRenderer();
+            menu.BackColor = Ui.Card;
+            menu.ForeColor = Ui.Text;
             miStatus.Enabled = false;
-            var menu = new ContextMenuStrip();
             menu.Items.Add(miStatus);
             menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add("Abrir painel", null, (s, a) => ShowPanel());
+            var show = menu.Items.Add("Abrir painel", null, (s, a) => ShowPanel());
+            defaultItemFont = new Font(menu.Font, FontStyle.Bold);
+            show.Font = defaultItemFont;
             menu.Items.Add("Entrar na Twitch", null, (s, a) => eng.RequestLogin());
             menu.Items.Add(miPause);
             miPause.Click += (s, a) => { lock (eng.L) eng.Paused = !eng.Paused; eng.WakeNow(); };
+            menu.Items.Add("Verificar agora", null, (s, a) => eng.WakeNow());
             menu.Items.Add(miStart);
-            miStart.Click += (s, a) => Autostart.Set(!Autostart.Get());
+            miStart.Click += (s, a) => Autostart.Set(miStart.Checked);
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("Sair", null, (s, a) => Quit());
             menu.Opening += (s, a) => { miStart.Checked = Autostart.Get(); };
 
+            panel = new Panel(eng, Ico(Ui.Accent));
+            panel.HiddenToTray += (s, a) =>
+            {
+                if (warnedHidden) return;
+                warnedHidden = true;
+                lastNoticeKind = "info";
+                tray.ShowBalloonTip(5000, "LiveStore", "LiveStore continua rodando aqui na bandeja", ToolTipIcon.Info);
+            };
             tray.ContextMenuStrip = menu;
-            tray.Icon = Ico(Color.Gray);
-            tray.Text = "LiveStore";
-            tray.Visible = true;
             tray.DoubleClick += (s, a) => ShowPanel();
-
-            panel = new Panel(eng);
+            tray.BalloonTipClicked += (s, a) =>
+            {
+                if (lastNoticeKind == "login") eng.RequestLogin(); else ShowPanel();
+            };
+            Update();
+            tray.Visible = true;
             eng.Start();
             timer.Tick += (s, a) => Update();
             timer.Start();
@@ -926,8 +1200,10 @@ try {
 
         void ShowPanel()
         {
+            panel.WindowState = FormWindowState.Normal;
+            panel.UpdateView(Take());
             panel.Show();
-            if (panel.WindowState == FormWindowState.Minimized) panel.WindowState = FormWindowState.Normal;
+            panel.BringToFront();
             panel.Activate();
         }
 
@@ -945,73 +1221,373 @@ try {
             var s = new Snap();
             lock (eng.L)
             {
-                s.Account = eng.Account; s.Current = eng.Current; s.Lives = eng.Lives.ToList(); s.LastCheck = eng.LastCheck;
+                s.Account = eng.Account; s.Lives = eng.Lives.ToList(); s.LastCheck = eng.LastCheck;
                 s.Bonus = eng.Bonus; s.Paused = eng.Paused; s.NeedLogin = eng.NeedLogin; s.LoggingIn = eng.LoggingIn;
                 s.Saldo = eng.Saldo; s.Forced = eng.Forced;
                 var cur = eng.Current;
-                if (s.LoggingIn) { s.StatusText = "aguardando você entrar na janela da Twitch"; s.Color = Color.DarkOrange; }
-                else if (s.NeedLogin) { s.StatusText = "não conectado — clique em Entrar na Twitch"; s.Color = Color.Firebrick; }
-                else if (s.Paused) { s.StatusText = "pausado"; s.Color = Color.Gray; }
+                if (cur != null)
+                {
+                    var elapsed = DateTime.Now - eng.WatchStart;
+                    s.ChannelLogin = cur.Login;
+                    s.Channel = cur.Nome ?? cur.Login;
+                    s.Game = string.IsNullOrEmpty(cur.Game) ? "Categoria indisponível" : cur.Game;
+                    s.Viewers = cur.Viewers;
+                    s.WatchTime = elapsed.TotalHours >= 1 ? string.Format("{0} h {1:00} min", (int)elapsed.TotalHours, elapsed.Minutes)
+                        : string.Format("{0} min", Math.Max(0, (int)elapsed.TotalMinutes));
+                }
+                if (s.LoggingIn) SetState(s, "Aguardando login", "Aguardando você entrar na janela da Twitch", Ui.Amber, Ui.AmberDark, Color.DarkOrange);
+                else if (s.NeedLogin) SetState(s, "Não conectado", "Não conectado. Clique em Entrar na Twitch.", Ui.Red, Ui.RedDark, Color.Firebrick);
+                else if (s.Paused) SetState(s, "Pausado", "Pausado", Ui.Muted, Ui.Button, Color.Gray);
+                else if (eng.LastError != null) SetState(s, "Erro", "Erro: " + eng.LastError, Ui.Red, Ui.RedDark, Color.Firebrick);
                 else if (cur != null)
                 {
-                    var min = (int)(DateTime.Now - eng.WatchStart).TotalMinutes;
-                    s.StatusText = "assistindo " + cur.Nome + " há " + min + " min (" + cur.Viewers + " viewers, " + cur.Game + ")";
-                    s.Color = eng.VideoOk || eng.VideoT < 0 ? Color.ForestGreen : Color.DarkOrange;
+                    string watching = "Assistindo " + s.Channel + " há " + s.WatchTime;
+                    if (eng.VideoOk || eng.VideoT < 0)
+                        SetState(s, "Assistindo", watching, Ui.Green, Ui.GreenDark, Color.SeaGreen);
+                    else
+                        SetState(s, "Assistindo", watching + " · vídeo parado", Ui.Amber, Ui.AmberDark, Color.DarkOrange);
                 }
-                else if (eng.LastError != null) { s.StatusText = "erro: " + eng.LastError; s.Color = Color.Firebrick; }
-                else if (eng.LastCheck == DateTime.MinValue) { s.StatusText = "iniciando..."; s.Color = Color.Gray; }
-                else { s.StatusText = "nenhum parceiro ao vivo em Tibia agora — aguardando"; s.Color = Color.Goldenrod; }
+                else if (eng.LastCheck == DateTime.MinValue) SetState(s, "Iniciando", "Iniciando…", Ui.Muted, Ui.Button, Color.Gray);
+                else SetState(s, "Aguardando", "Nenhum parceiro ao vivo em Tibia", Ui.Amber, Ui.AmberDark, Color.Goldenrod);
 
-                if (cur == null) s.VideoText = "Vídeo: -";
-                else if (eng.VideoT < 0) s.VideoText = "Vídeo: carregando (confere no próximo ciclo)";
-                else if (eng.VideoOk) s.VideoText = "Vídeo: rodando OK (posição " + (int)eng.VideoT + "s)";
-                else s.VideoText = "Vídeo: parado — vai recarregar sozinho";
+                s.VideoColor = Ui.Muted;
+                if (cur == null) s.VideoText = "Vídeo: —";
+                else if (eng.VideoT < 0) { s.VideoText = "Vídeo: carregando"; s.VideoColor = Ui.Amber; }
+                else if (eng.VideoOk) { s.VideoText = "Vídeo: rodando OK (" + (int)eng.VideoT + " s)"; s.VideoColor = Ui.Green; }
+                else { s.VideoText = "Vídeo: parado · recarga automática"; s.VideoColor = Ui.Amber; }
             }
             return s;
+        }
+
+        static void SetState(Snap s, string state, string details, Color tone, Color tint, Color icon)
+        {
+            s.State = state; s.StatusText = details;
+            s.Tone = tone; s.Tint = tint; s.IconColor = icon;
         }
 
         void Update()
         {
             string line;
             while (App.UiLog.TryDequeue(out line)) panel.AppendLog(line);
+            panel.UpdatePreview();
             var s = Take();
-            miStatus.Text = s.StatusText.Length > 60 ? s.StatusText.Substring(0, 60) + "…" : s.StatusText;
+            miStatus.Text = Shorten(s.StatusText, 60);
             miPause.Text = s.Paused ? "Retomar" : "Pausar";
-            var tip = "LiveStore: " + s.StatusText;
-            tray.Text = tip.Length > 63 ? tip.Substring(0, 62) + "…" : tip;
-            tray.Icon = Ico(s.Color);
+            string text = Shorten("LiveStore: " + s.StatusText, 63);
+            if (tray.Text != text) tray.Text = text;
+            var icon = Ico(s.IconColor);
+            if (tray.Icon != icon) tray.Icon = icon;
             if (panel.Visible) panel.UpdateView(s);
-            if (s.NeedLogin && !warnedLogin)
+            // notificações do Windows vindas do motor (conta desconectada, sem conexão, etc.)
+            string[] n;
+            while (App.Notices.TryDequeue(out n))
             {
-                warnedLogin = true;
-                tray.ShowBalloonTip(8000, "LiveStore", "Conecte sua conta da Twitch: clique com o botão direito no ícone > Entrar na Twitch.", ToolTipIcon.Info);
+                lastNoticeKind = n[0];
+                tray.ShowBalloonTip(10000, n[1], n[2], n[0] == "login" ? ToolTipIcon.Warning : ToolTipIcon.Info);
             }
-            if (!s.NeedLogin) warnedLogin = false;
         }
 
-        Icon Ico(Color c)
+        static string Shorten(string text, int limit)
         {
-            Icon i;
-            if (!icons.TryGetValue(c, out i)) { i = MakeIcon(c); icons[c] = i; }
-            return i;
+            if (text.Length <= limit) return text;
+            int end = limit - 1;
+            if (char.IsHighSurrogate(text[end - 1])) end--;
+            return text.Substring(0, end) + "…";
         }
 
-        public static Icon MakeIcon(Color c)
+        Icon Ico(Color color)
+        {
+            Icon icon;
+            if (!icons.TryGetValue(color, out icon)) { icon = MakeIcon(color); icons[color] = icon; }
+            return icon;
+        }
+
+        static Icon MakeIcon(Color color)
         {
             using (var bmp = new Bitmap(32, 32))
             {
                 using (var g = Graphics.FromImage(bmp))
+                using (var shape = Ui.Rounded(new Rectangle(1, 1, 30, 30), 9))
+                using (var brush = new SolidBrush(color))
                 {
                     g.SmoothingMode = SmoothingMode.AntiAlias;
-                    g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
-                    using (var br = new SolidBrush(c)) g.FillEllipse(br, 1, 1, 30, 30);
-                    using (var f = new Font("Segoe UI", 15f, FontStyle.Bold, GraphicsUnit.Pixel))
-                    using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
-                        g.DrawString("L", f, Brushes.White, new RectangleF(0, 1, 32, 32), sf);
+                    g.FillPath(brush, shape);
+                    g.FillPolygon(Brushes.White, new[] { new Point(12, 8), new Point(24, 16), new Point(12, 24) });
                 }
-                return Icon.FromHandle(bmp.GetHicon());
+                var handle = bmp.GetHicon();
+                try
+                {
+                    using (var borrowed = Icon.FromHandle(handle)) return (Icon)borrowed.Clone();
+                }
+                finally { DestroyIcon(handle); }
             }
         }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && !disposed)
+            {
+                disposed = true;
+                timer.Dispose();
+                tray.Dispose();
+                menu.Dispose();
+                defaultItemFont.Dispose();
+                panel.Dispose();
+                foreach (var icon in icons.Values) icon.Dispose();
+                icons.Clear();
+            }
+            base.Dispose(disposing);
+        }
+    }
+
+    static class Ui
+    {
+        public static readonly Color Background = Color.FromArgb(14, 14, 16), Card = Color.FromArgb(24, 24, 27), Inset = Color.FromArgb(17, 17, 20);
+        public static readonly Color Text = Color.FromArgb(239, 239, 241), Muted = Color.FromArgb(173, 173, 184);
+        public static readonly Color Accent = Color.FromArgb(145, 70, 255), Lavender = Color.FromArgb(219, 193, 255), PurpleDark = Color.FromArgb(55, 32, 85);
+        public static readonly Color Button = Color.FromArgb(47, 47, 53), Hover = Color.FromArgb(61, 61, 70), AccentHover = Color.FromArgb(116, 48, 209);
+        public static readonly Color Green = Color.FromArgb(48, 223, 125), GreenDark = Color.FromArgb(19, 56, 41);
+        public static readonly Color Amber = Color.FromArgb(255, 196, 102), AmberDark = Color.FromArgb(62, 46, 24);
+        public static readonly Color Red = Color.FromArgb(255, 132, 143), RedDark = Color.FromArgb(64, 32, 38);
+
+        public const TextFormatFlags CenteredText = TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
+            TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix;
+
+        public static Label Label(string text, Color color)
+        {
+            return new Label { Text = text, ForeColor = color, AutoEllipsis = true, Dock = DockStyle.Fill,
+                Margin = Padding.Empty, TextAlign = ContentAlignment.MiddleLeft, UseMnemonic = false };
+        }
+
+        public static GraphicsPath Rounded(Rectangle bounds, int radius)
+        {
+            int d = Math.Min(radius * 2, Math.Min(bounds.Width, bounds.Height));
+            var path = new GraphicsPath();
+            path.AddArc(bounds.Left, bounds.Top, d, d, 180, 90);
+            path.AddArc(bounds.Right - d, bounds.Top, d, d, 270, 90);
+            path.AddArc(bounds.Right - d, bounds.Bottom - d, d, d, 0, 90);
+            path.AddArc(bounds.Left, bounds.Bottom - d, d, d, 90, 90);
+            path.CloseFigure();
+            return path;
+        }
+    }
+
+    sealed class UiButton : Button
+    {
+        bool hovering, primary;
+
+        public UiButton()
+        {
+            Dock = DockStyle.Fill;
+            Margin = Padding.Empty;
+            FlatStyle = FlatStyle.Flat;
+            UseVisualStyleBackColor = false;
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.ResizeRedraw, true);
+            DoubleBuffered = true;
+        }
+
+        public bool Primary
+        {
+            get { return primary; }
+            set { if (primary != value) { primary = value; Invalidate(); } }
+        }
+
+        protected override void OnMouseEnter(EventArgs e)
+        {
+            base.OnMouseEnter(e);
+            hovering = true;
+            Invalidate();
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            hovering = false;
+            Invalidate();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            e.Graphics.Clear(Parent == null ? Ui.Background : Parent.BackColor);
+            var bounds = ClientRectangle;
+            if (bounds.Width < 2 || bounds.Height < 2) return;
+            bool highlight = hovering || (Focused && ShowFocusCues);
+            var color = Enabled ? (primary ? (highlight ? Ui.AccentHover : Ui.Accent) : (highlight ? Ui.Hover : Ui.Button)) : Ui.Card;
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var shape = Ui.Rounded(bounds, Math.Max(4, Font.Height / 2)))
+            using (var fill = new SolidBrush(color))
+                e.Graphics.FillPath(fill, shape);
+            bounds.Inflate(-3, 0);
+            TextRenderer.DrawText(e.Graphics, Text, Font, bounds, Enabled ? (primary ? Color.White : Ui.Text) : Ui.Muted, Ui.CenteredText);
+        }
+    }
+
+    sealed class UiPill : Label
+    {
+        Color tint;
+
+        public UiPill()
+        {
+            Dock = DockStyle.Fill;
+            UseMnemonic = false;
+            DoubleBuffered = true;
+        }
+
+        public void SetTone(Color foreground, Color background)
+        {
+            if (ForeColor == foreground && tint == background) return;
+            ForeColor = foreground;
+            tint = background;
+            Invalidate();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            if (Width < 2 || Height < 2 || Text.Length == 0) return;
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var shape = Ui.Rounded(ClientRectangle, Height / 2))
+            using (var fill = new SolidBrush(tint))
+                e.Graphics.FillPath(fill, shape);
+            var text = ClientRectangle;
+            text.Inflate(-Font.Height / 2, 0);
+            TextRenderer.DrawText(e.Graphics, Text, Font, text, ForeColor, Ui.CenteredText);
+        }
+    }
+
+    sealed class LiveList : ListView
+    {
+        static readonly Color SelectedRow = Color.FromArgb(57, 57, 65), SelectedCurrent = Color.FromArgb(83, 47, 127);
+        string current;
+
+        public LiveList()
+        {
+            Dock = DockStyle.Fill;
+            Margin = Padding.Empty;
+            BackColor = Ui.Inset;
+            ForeColor = Ui.Text;
+            BorderStyle = BorderStyle.None;
+            View = View.Details;
+            HeaderStyle = ColumnHeaderStyle.Nonclickable;
+            FullRowSelect = true;
+            MultiSelect = false;
+            HideSelection = false;
+            OwnerDraw = true;
+            DoubleBuffered = true;
+            Columns.Add("Canal");
+            Columns.Add("Viewers", 70, HorizontalAlignment.Right);
+            Columns.Add("Título");
+            DrawColumnHeader += PaintHeader;
+            DrawSubItem += PaintCell;
+            SelectedIndexChanged += (s, e) => Invalidate();
+        }
+
+        public void ReplaceRows(List<Partner> partners)
+        {
+            var selected = SelectedItems.Count == 0 ? null : (string)SelectedItems[0].Tag;
+            BeginUpdate();
+            try
+            {
+                Items.Clear();
+                foreach (var partner in partners)
+                {
+                    var item = new ListViewItem(new[] { partner.Nome, partner.Viewers.ToString(), partner.Title }) { Tag = partner.Login };
+                    Items.Add(item);
+                    if (selected != null && partner.Login == selected) item.Selected = true;
+                }
+            }
+            finally { EndUpdate(); }
+            ResizeColumns();
+        }
+
+        public void SetCurrent(string login)
+        {
+            if (current == login) return;
+            current = login;
+            Invalidate();
+        }
+
+        protected override void OnClientSizeChanged(EventArgs e)
+        {
+            base.OnClientSizeChanged(e);
+            ResizeColumns();
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            ResizeColumns();
+        }
+
+        void ResizeColumns()
+        {
+            if (!IsHandleCreated || Columns.Count != 3 || ClientSize.Width < 3) return;
+            int width = ClientSize.Width;
+            int channel = width * 30 / 100;
+            int viewers = Math.Min(70, width - channel);
+            int title = width - channel - viewers;
+            if (Columns[0].Width != channel) Columns[0].Width = channel;
+            if (Columns[1].Width != viewers) Columns[1].Width = viewers;
+            if (Columns[2].Width != title) Columns[2].Width = title;
+        }
+
+        void PaintHeader(object sender, DrawListViewColumnHeaderEventArgs e)
+        {
+            using (var fill = new SolidBrush(Ui.Button)) e.Graphics.FillRectangle(fill, e.Bounds);
+            DrawCellText(e.Graphics, e.Bounds, e.Header.Text, Ui.Muted, e.ColumnIndex == 1);
+        }
+
+        void PaintCell(object sender, DrawListViewSubItemEventArgs e)
+        {
+            bool live = current != null && current == (string)e.Item.Tag;
+            var color = e.Item.Selected ? (live ? SelectedCurrent : SelectedRow) : (live ? Ui.PurpleDark : Ui.Inset);
+            using (var fill = new SolidBrush(color)) e.Graphics.FillRectangle(fill, e.Bounds);
+            if (live && e.ColumnIndex == 0)
+                using (var marker = new SolidBrush(Ui.Accent))
+                    e.Graphics.FillRectangle(marker, e.Bounds.X, e.Bounds.Y, Math.Max(2, Font.Height / 5), e.Bounds.Height);
+            DrawCellText(e.Graphics, e.Bounds, e.SubItem.Text, live ? Ui.Lavender : Ui.Text, e.ColumnIndex == 1);
+        }
+
+        void DrawCellText(Graphics graphics, Rectangle bounds, string text, Color color, bool right)
+        {
+            bounds.Inflate(-Font.Height / 2, 0);
+            if (bounds.Width < 1) return;
+            var flags = TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix;
+            TextRenderer.DrawText(graphics, text, Font, bounds, color, flags | (right ? TextFormatFlags.Right : TextFormatFlags.Left));
+        }
+    }
+
+    sealed class UiMenuRenderer : ToolStripProfessionalRenderer
+    {
+        public UiMenuRenderer() : base(new UiMenuColors()) { RoundedEdges = false; }
+
+        protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
+        {
+            e.TextColor = e.Item.Enabled ? Ui.Text : Ui.Muted;
+            base.OnRenderItemText(e);
+        }
+
+        protected override void OnRenderItemCheck(ToolStripItemImageRenderEventArgs e)
+        {
+            var box = e.ImageRectangle;
+            int x = box.Left + box.Width / 2, y = box.Top + box.Height / 2;
+            int step = Math.Max(2, box.Height / 5);
+            using (var pen = new Pen(Ui.Lavender, Math.Max(2, box.Height / 8)))
+                e.Graphics.DrawLines(pen, new[] { new Point(x - step, y), new Point(x - 1, y + step - 1), new Point(x + step + 1, y - step) });
+        }
+    }
+
+    sealed class UiMenuColors : ProfessionalColorTable
+    {
+        public UiMenuColors() { UseSystemColors = false; }
+        public override Color ToolStripDropDownBackground { get { return Ui.Card; } }
+        public override Color ImageMarginGradientBegin { get { return Ui.Card; } }
+        public override Color ImageMarginGradientMiddle { get { return Ui.Card; } }
+        public override Color ImageMarginGradientEnd { get { return Ui.Card; } }
+        public override Color MenuBorder { get { return Ui.Hover; } }
+        public override Color MenuItemBorder { get { return Ui.PurpleDark; } }
+        public override Color MenuItemSelected { get { return Ui.PurpleDark; } }
+        public override Color SeparatorDark { get { return Ui.Hover; } }
+        public override Color SeparatorLight { get { return Ui.Card; } }
     }
 
     static class Program

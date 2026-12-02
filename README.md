@@ -51,6 +51,28 @@ build.bat
 
 O resultado é o `LiveStore.exe`, gerado ao lado do `LiveStore.cs`. Todo o código está em um único arquivo para facilitar a auditoria.
 
-## Aviso
+## De onde vem a lista de quem está ao vivo
 
-Projeto pessoal e não oficial, sem vínculo com a Twitch ou com o RubinOT. Automatizar a visualização pode ir contra os termos de uso. Use por sua conta.
+O app consulta a API pública da Twitch (`gql.twitch.tv`) sem usar a sua conta:
+
+1. os membros da Twitch Team `rubinot`;
+2. os canais listados em `canais` no `config.json`.
+
+Ele fica com quem está **ao vivo** em Tibia (ou com "Rubin" no título) e escolhe a live com mais viewers. Seus favoritos têm prioridade. Ele continua na mesma live enquanto ela durar e troca sozinho quando:
+
+- a live acaba;
+- o streamer sai de Tibia;
+- uma raid leva a aba para outro canal.
+
+## Resiliência
+
+- **Internet caiu:** tenta de novo a cada 20 s e recarrega a live assim que a conexão volta.
+- **Vídeo travou:** depois de 2 checagens sem o vídeo avançar, recarrega a live.
+- **Navegador fechou ou travou:** reinicia o navegador sozinho. Se o app fechar, o navegador invisível fecha junto.
+- **Sessão da Twitch expirou:** o ícone fica vermelho e pede para entrar de novo.
+
+## Avisos
+
+- **Não use em PC compartilhado** com outras contas do Windows (lan house, acesso remoto). O navegador invisível é controlado por uma porta local (só `127.0.0.1`). Outro usuário logado na mesma máquina poderia, em tese, ler a sessão da Twitch por ela.
+- Visualização automatizada pode ir contra os Termos da Twitch, e **a conta pode ser punida**. Use por sua conta e risco.
+- Projeto pessoal e não oficial, sem vínculo com a Twitch ou com o RubinOT.
