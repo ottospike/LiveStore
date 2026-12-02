@@ -1258,6 +1258,7 @@ try {
             };
             tray.ContextMenuStrip = menu;
             tray.DoubleClick += (s, a) => ShowPanel();
+            tray.MouseClick += (s, a) => { if (a.Button == MouseButtons.Left) ShowPanel(); }; // clique simples também abre
             tray.BalloonTipClicked += (s, a) =>
             {
                 if (lastNoticeKind == "login") eng.RequestLogin(); else ShowPanel();
