@@ -61,6 +61,14 @@ namespace LiveStore
         public static readonly ConcurrentQueue<string[]> Notices = new ConcurrentQueue<string[]>();
         public static void Notify(string kind, string title, string text) { Notices.Enqueue(new[] { kind, title, text }); }
 
+        // abre algo e já libera o handle do processo (não precisamos dele)
+        public static void Start(string file, string args = null)
+        {
+            var p = args == null ? Process.Start(file) : Process.Start(file, args);
+            if (p != null) p.Dispose();
+        }
+        public static void Start(ProcessStartInfo psi) { var p = Process.Start(psi); if (p != null) p.Dispose(); }
+
         public static void Log(string msg)
         {
             var line = "[" + DateTime.Now.ToString("dd/MM HH:mm:ss") + "] " + msg;
@@ -194,7 +202,11 @@ namespace LiveStore
         public static Cdp Connect(string url)
         {
             var c = new Cdp();
-            if (!c.ws.ConnectAsync(new Uri(url), CancellationToken.None).Wait(10000)) throw new Exception("timeout conectando no navegador");
+            try
+            {
+                if (!c.ws.ConnectAsync(new Uri(url), CancellationToken.None).Wait(10000)) throw new Exception("timeout conectando no navegador");
+            }
+            catch { c.Dispose(); throw; }
             Task.Run(() => c.RecvLoop());
             return c;
         }
@@ -211,8 +223,9 @@ namespace LiveStore
                     if (r.MessageType == WebSocketMessageType.Close) break;
                     ms.Write(buf, 0, r.Count);
                     if (!r.EndOfMessage) continue;
-                    var s = Encoding.UTF8.GetString(ms.ToArray());
+                    var s = Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length);
                     ms.SetLength(0);
+                    if (s.IndexOf("\"id\":", StringComparison.Ordinal) < 0) continue; // evento sem id (Page.* etc.): ignorado
                     var m = Json.Parse(s) as Dictionary<string, object>;
                     if (m == null || !m.ContainsKey("id")) continue;
                     int id = Convert.ToInt32(m["id"]);
@@ -402,10 +415,14 @@ namespace LiveStore
             req.Headers.Add("Client-ID", CID);
             var body = Encoding.UTF8.GetBytes(Json.Ser(new Dictionary<string, object> { { "query", query }, { "variables", vars } }));
             req.ContentLength = body.Length;
-            using (var s = req.GetRequestStream()) s.Write(body, 0, body.Length);
-            using (var r = req.GetResponse())
-            using (var sr = new StreamReader(r.GetResponseStream(), Encoding.UTF8))
-                return Json.Get(Json.Parse(sr.ReadToEnd()), "data");
+            try
+            {
+                using (var s = req.GetRequestStream()) s.Write(body, 0, body.Length);
+                using (var r = req.GetResponse())
+                using (var sr = new StreamReader(r.GetResponseStream(), Encoding.UTF8))
+                    return Json.Get(Json.Parse(sr.ReadToEnd()), "data");
+            }
+            catch (WebException e) { if (e.Response != null) e.Response.Close(); throw; }
         }
 
         static Partner ToPartner(object n)
@@ -606,6 +623,7 @@ try {
                 App.Notify("info", "LiveStore com problemas", "O navegador reiniciou " + launches.Count + " vezes em 15 min. Abra o painel e veja o registro.");
             }
             br = Browser.Launch(true, null, cfg.Navegador);
+            browserStart = DateTime.Now;
             try { SetupBrowser(); }
             catch { CloseBrowser(); throw; } // nunca fica com navegador "meio pronto"
         }
@@ -637,10 +655,18 @@ try {
             Page("Page.addScriptToEvaluateOnNewDocument", new { source = PAGE_SETUP });
         }
 
+        DateTime browserStart, lastNav;
+
         void Go(Partner p)
         {
             Page("Page.navigate", new { url = p == null ? "about:blank" : "https://www.twitch.tv/" + p.Login });
-            lock (L) { Current = p; WatchStart = DateTime.Now; VideoT = -1; VideoOk = false; Saldo = ""; }
+            lastNav = DateTime.Now;
+            lock (L)
+            {
+                // recarregar o mesmo canal não zera o "assistindo há"
+                if (Current == null || p == null || Current.Login != p.Login) WatchStart = DateTime.Now;
+                Current = p; VideoT = -1; VideoOk = false; Saldo = "";
+            }
             stalls = 0;
         }
 
@@ -719,6 +745,9 @@ try {
             }
             lock (L) { Current.Viewers = alvo.Viewers; Current.Title = alvo.Title; Current.Game = alvo.Game; }
             if (recovered) { App.Log("Recarregando a live após a queda de conexão."); Go(alvo); return; }
+            // manutenção de memória: o player da Twitch cresce em abas abertas por muitas horas
+            if ((DateTime.Now - browserStart).TotalHours >= 24) { App.Log("Reinício programado do navegador (24 h), para liberar memória."); CloseBrowser(); WakeNow(); return; }
+            if ((DateTime.Now - lastNav).TotalHours >= 4) { App.Log("Recarregando a aba (4 h na mesma página), para liberar memória."); Go(alvo); return; }
 
             var res = Page("Runtime.evaluate", new { expression = PAGE_TICK, returnByValue = true });
             var st = Json.Parse(Json.Str(res, "result", "value") ?? "{}");
@@ -813,7 +842,7 @@ try {
     // ───────────────────────── Atualização (sempre pergunta; só instala .exe assinado pela chave do autor) ─────────────────────────
     static class Updater
     {
-        public const string Version = "1.4";
+        public const string Version = "1.5";
         const string Repo = "ottospike/LiveStore";
         const string Api = "https://api.github.com/repos/" + Repo + "/releases/latest";
         const string Page = "https://github.com/" + Repo + "/releases/latest";
@@ -829,9 +858,13 @@ try {
             req.UserAgent = "LiveStore";
             req.Accept = "application/vnd.github+json";
             req.Timeout = 10000; req.ReadWriteTimeout = 10000;
-            using (var r = req.GetResponse())
-            using (var sr = new StreamReader(r.GetResponseStream(), Encoding.UTF8))
-                return Json.Str(Json.Parse(sr.ReadToEnd()), "tag_name");
+            try
+            {
+                using (var r = req.GetResponse())
+                using (var sr = new StreamReader(r.GetResponseStream(), Encoding.UTF8))
+                    return Json.Str(Json.Parse(sr.ReadToEnd()), "tag_name");
+            }
+            catch (WebException e) { if (e.Response != null) e.Response.Close(); throw; }
         }
 
         static bool ValidTag(string tag)
@@ -878,7 +911,10 @@ try {
             req.UserAgent = "LiveStore";
             req.Timeout = 20000; req.ReadWriteTimeout = 20000;
             req.AllowAutoRedirect = true;
-            using (var r = req.GetResponse())
+            WebResponse resp;
+            try { resp = req.GetResponse(); }
+            catch (WebException e) { if (e.Response != null) e.Response.Close(); throw; }
+            using (var r = resp)
             using (var st = r.GetResponseStream())
             using (var ms = new MemoryStream())
             {
@@ -914,16 +950,7 @@ try {
             Task.Run(() =>
             {
                 string tag = null, err = null;
-                try
-                {
-                    var req = (HttpWebRequest)WebRequest.Create(Api);
-                    req.UserAgent = "LiveStore";
-                    req.Accept = "application/vnd.github+json";
-                    req.Timeout = 10000; req.ReadWriteTimeout = 10000;
-                    using (var r = req.GetResponse())
-                    using (var sr = new StreamReader(r.GetResponseStream(), Encoding.UTF8))
-                        tag = Json.Str(Json.Parse(sr.ReadToEnd()), "tag_name");
-                }
+                try { tag = FetchLatestTag(); }
                 catch (Exception e) { err = e.Message; }
                 ui.BeginInvoke(new Action(() =>
                 {
@@ -979,7 +1006,7 @@ try {
                     catch { try { File.Move(old, path); } catch { } throw; }
 
                     // abre a versão nova, que espera este processo sair (instância única)
-                    Process.Start(new ProcessStartInfo(path, "--tray --atualizado --wait-pid " + Process.GetCurrentProcess().Id) { UseShellExecute = false });
+                    App.Start(new ProcessStartInfo(path, "--tray --atualizado --wait-pid " + Process.GetCurrentProcess().Id) { UseShellExecute = false });
                 }
                 catch (Exception e) { fail = e.Message; }
                 ui.BeginInvoke(new Action(() =>
@@ -990,7 +1017,7 @@ try {
                         installing = false;
                         App.Log("Atualização falhou: " + fail);
                         var r = MessageBox.Show("Não foi possível atualizar: " + fail + "\n\nAbrir a página de download?", "LiveStore", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
-                        if (r == DialogResult.Yes) Process.Start(Page);
+                        if (r == DialogResult.Yes) App.Start(Page);
                         return;
                     }
                     App.Log("Atualizado para " + tag + ". Reiniciando...");
@@ -1076,6 +1103,15 @@ try {
         public event EventHandler HiddenToTray;
 
         UiButton upd;
+        int logLines;
+
+        public void SyncAutostart() { start.Checked = Autostart.Get(); }
+
+        protected override void OnVisibleChanged(EventArgs e)
+        {
+            base.OnVisibleChanged(e);
+            if (Visible) start.Checked = Autostart.Get();
+        }
 
         public void ShowUpdate(string tag)
         {
@@ -1151,7 +1187,7 @@ try {
             actions.Controls.Add(Button(open, "Abrir no navegador", (s, a) =>
             {
                 string l = null; lock (eng.L) if (eng.Current != null) l = eng.Current.Login;
-                if (l != null) Process.Start("https://www.twitch.tv/" + l);
+                if (l != null) App.Start("https://www.twitch.tv/" + l);
             }), 8, 0);
             layout.Controls.Add(actions, 0, 2);
 
@@ -1227,20 +1263,23 @@ try {
             start.Checked = Autostart.Get();
             start.Click += (s, a) => Autostart.Set(start.Checked);
             footer.Controls.Add(start, 0, 0);
-            var config = Button(new UiButton(), "Config", (s, a) => Process.Start(Path.Combine(Environment.SystemDirectory, "notepad.exe"), "\"" + App.ConfigFile + "\""));
+            var config = Button(new UiButton(), "Config", (s, a) => App.Start(Path.Combine(Environment.SystemDirectory, "notepad.exe"), "\"" + App.ConfigFile + "\""));
             config.Margin = new Padding(0, 0, 8, 0);
             upd = Button(new UiButton(), "Atualizar", (s, a) => Updater.InstallAvailable(this));
             upd.Margin = new Padding(0, 0, 8, 0);
             upd.Visible = false; // só aparece quando existe versão nova
             footer.Controls.Add(upd, 1, 0);
             footer.Controls.Add(config, 2, 0);
-            var folder = Button(new UiButton(), "Pasta", (s, a) => Process.Start(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"), "\"" + App.Data + "\""));
+            var folder = Button(new UiButton(), "Pasta", (s, a) => App.Start(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"), "\"" + App.Data + "\""));
             footer.Controls.Add(folder, 3, 0);
             layout.Controls.Add(footer, 0, 5);
 
             Controls.Add(layout);
             foreach (var line in File.Exists(App.LogFile) ? File.ReadAllLines(App.LogFile).Reverse().Take(60).Reverse() : new string[0])
+            {
                 log.AppendText(line + Environment.NewLine);
+                logLines++;
+            }
         }
 
         protected override void OnHandleCreated(EventArgs e)
@@ -1360,7 +1399,8 @@ try {
 
         public void AppendLog(string line)
         {
-            if (log.Lines.Length > 400) log.Lines = log.Lines.Skip(200).ToArray();
+            // contador próprio: GetLineFromCharIndex conta linhas quebradas na tela, não linhas do log
+            if (++logLines > 400) { log.Lines = log.Lines.Skip(200).ToArray(); logLines = log.Lines.Length; }
             log.AppendText(line + Environment.NewLine);
             log.ScrollToCaret();
         }
@@ -1384,7 +1424,6 @@ try {
             login.Primary = s.NeedLogin;
             login.Enabled = !s.LoggingIn;
             open.Enabled = print.Enabled = s.ChannelLogin != null;
-            start.Checked = Autostart.Get();
 
             if (s.LastCheck != lastListUpdate)
             {
@@ -1470,7 +1509,7 @@ try {
             menu.Items.Add("Verificar agora", null, (s, a) => eng.WakeNow());
             menu.Items.Add("Verificar atualização", null, (s, a) => Updater.Check(panel));
             menu.Items.Add(miStart);
-            miStart.Click += (s, a) => Autostart.Set(miStart.Checked);
+            miStart.Click += (s, a) => { Autostart.Set(miStart.Checked); panel.SyncAutostart(); };
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("Sair", null, (s, a) => Quit());
             menu.Opening += (s, a) => { miStart.Checked = Autostart.Get(); };
@@ -1563,7 +1602,7 @@ try {
             var s = new Snap();
             lock (eng.L)
             {
-                s.Account = eng.Account; s.Lives = eng.Lives.ToList(); s.LastCheck = eng.LastCheck;
+                s.Account = eng.Account; s.Lives = eng.Lives; s.LastCheck = eng.LastCheck;
                 s.Bonus = eng.Bonus; s.Paused = eng.Paused; s.NeedLogin = eng.NeedLogin; s.LoggingIn = eng.LoggingIn;
                 s.Saldo = eng.Saldo; s.Forced = eng.Forced;
                 var cur = eng.Current;
@@ -2075,6 +2114,7 @@ try {
                 var marker = Path.Combine(App.Data, ".iniciado");
                 Directory.CreateDirectory(App.Data);
                 ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+                ServicePointManager.DefaultConnectionLimit = 8; // padrão do .NET é 2 por host
                 if (args.Contains("--teste"))
                 {
                     // diagnóstico: lista quem está ao vivo e testa o navegador headless, grava no log e sai
