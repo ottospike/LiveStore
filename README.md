@@ -12,7 +12,7 @@ App de bandeja para Windows que deixa sua conta da Twitch assistindo, em segundo
 
 ## Privacidade
 
-- Fala **apenas com a Twitch** (`gql.twitch.tv` e `twitch.tv`).
+- Fala **apenas com a Twitch** (`gql.twitch.tv` e `twitch.tv`). A única exceção é o botão **Atualizações**: quando você clica, ele consulta `api.github.com` para ver se existe versão nova e só abre a página de download. Nada é baixado nem executado sozinho.
 - Não tem telemetria, atualização automática, servidor local nem "boost" de outros canais.
 - Seu login fica num perfil de navegador separado, em `%LOCALAPPDATA%\LiveStore\perfil`, e não sai do seu PC.
 

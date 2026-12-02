@@ -495,7 +495,13 @@ try {
   var v = q('video');
   if (v && v.paused) { try { v.play(); } catch (e) {} }
   var bal = q('[data-test-selector=""balance-string""]');
-  return JSON.stringify({ t: v ? v.currentTime : -1, bonus: bonus, saldo: bal ? bal.textContent : '', path: location.pathname });
+  var saldo = bal ? bal.textContent : '';
+  if (!saldo) {
+    var sum = q('[data-test-selector=""community-points-summary""]') || q('.community-points-summary');
+    var m = sum ? (sum.innerText || '').match(/[0-9][0-9.,]*\s*[KkMm]?/) : null;
+    if (m) saldo = m[0].trim();
+  }
+  return JSON.stringify({ t: v ? v.currentTime : -1, bonus: bonus, saldo: saldo, path: location.pathname });
 })()";
 
         public readonly object L = new object();
@@ -553,7 +559,9 @@ try {
                     }
                 }
                 // com erro (ex.: internet caiu), tenta de novo mais rápido
-                wake.WaitOne(TimeSpan.FromSeconds(errors > 0 || netDown ? 20 : cfg.ChecarSeg));
+                // logo depois de trocar de live, confere o vídeo em 15 s (o painel sai do "carregando" rápido)
+                bool justSwitched; lock (L) justSwitched = Current != null && VideoT < 0;
+                wake.WaitOne(TimeSpan.FromSeconds(errors > 0 || netDown ? 20 : justSwitched ? 15 : cfg.ChecarSeg));
             }
         }
         int errors;
@@ -802,6 +810,60 @@ try {
         static string Cut(string s, int n) { s = s ?? ""; return s.Length <= n ? s : s.Substring(0, n) + "…"; }
     }
 
+    // ───────────────────────── Verificar atualização (só consulta; nunca baixa nem executa) ─────────────────────────
+    static class Updater
+    {
+        public const string Version = "1.1";
+        const string Api = "https://api.github.com/repos/ottospike/LiveStore/releases/latest";
+        const string Page = "https://github.com/ottospike/LiveStore/releases/latest";
+
+        static System.Version Parse(string tag)
+        {
+            System.Version v;
+            var t = (tag ?? "").Trim().TrimStart('v', 'V');
+            if (t.IndexOf('.') < 0) t += ".0";
+            return System.Version.TryParse(t, out v) ? v : null;
+        }
+
+        public static void Check(Control ui)
+        {
+            Task.Run(() =>
+            {
+                string tag = null, err = null;
+                try
+                {
+                    var req = (HttpWebRequest)WebRequest.Create(Api);
+                    req.UserAgent = "LiveStore";
+                    req.Accept = "application/vnd.github+json";
+                    req.Timeout = 10000; req.ReadWriteTimeout = 10000;
+                    using (var r = req.GetResponse())
+                    using (var sr = new StreamReader(r.GetResponseStream(), Encoding.UTF8))
+                        tag = Json.Str(Json.Parse(sr.ReadToEnd()), "tag_name");
+                }
+                catch (Exception e) { err = e.Message; }
+                ui.BeginInvoke(new Action(() =>
+                {
+                    var mine = Parse(Version);
+                    var remote = Parse(tag);
+                    if (err != null || remote == null)
+                    {
+                        App.Log("Não consegui verificar atualização: " + (err ?? "resposta inválida"));
+                        MessageBox.Show("Não consegui verificar agora. Tente de novo mais tarde.", "LiveStore");
+                        return;
+                    }
+                    if (remote > mine)
+                    {
+                        App.Log("Nova versão disponível: " + tag + " (atual: v" + Version + ").");
+                        var r = MessageBox.Show("Nova versão disponível: " + tag + "\nVocê está na v" + Version + ".\n\nAbrir a página de download?\n(Feche o LiveStore e substitua o .exe pelo novo.)",
+                            "LiveStore", MessageBoxButtons.YesNo, MessageBoxIcon.Information);
+                        if (r == DialogResult.Yes) Process.Start(Page);
+                    }
+                    else MessageBox.Show("Você já está na versão mais recente (v" + Version + ").", "LiveStore");
+                }));
+            });
+        }
+    }
+
     // ───────────────────────── Iniciar com o Windows ─────────────────────────
     static class Autostart
     {
@@ -852,7 +914,7 @@ try {
         public Panel(Engine engine, Icon icon)
         {
             eng = engine;
-            Text = "LiveStore — RubinOT Live Coins";
+            Text = "LiveStore v" + Updater.Version + " — RubinOT Live Coins";
             AutoScaleDimensions = new SizeF(96f, 96f);
             AutoScaleMode = AutoScaleMode.Dpi;
             ClientSize = new Size(810, 690);
@@ -982,7 +1044,7 @@ try {
             lower.Controls.Add(logCard, 1, 0);
             layout.Controls.Add(lower, 0, 4);
 
-            var footer = Grid(new[] { 73f, 14f, 13f }, 0);
+            var footer = Grid(new[] { 58f, 16f, 13f, 13f }, 0);
             footer.Padding = new Padding(2, 3, 0, 3);
             start.Dock = DockStyle.Fill;
             start.Margin = Padding.Empty;
@@ -994,9 +1056,12 @@ try {
             footer.Controls.Add(start, 0, 0);
             var config = Button(new UiButton(), "Config", (s, a) => Process.Start(Path.Combine(Environment.SystemDirectory, "notepad.exe"), "\"" + App.ConfigFile + "\""));
             config.Margin = new Padding(0, 0, 8, 0);
-            footer.Controls.Add(config, 1, 0);
+            var upd = Button(new UiButton(), "Atualizações", (s, a) => Updater.Check(this));
+            upd.Margin = new Padding(0, 0, 8, 0);
+            footer.Controls.Add(upd, 1, 0);
+            footer.Controls.Add(config, 2, 0);
             var folder = Button(new UiButton(), "Pasta", (s, a) => Process.Start(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"), "\"" + App.Data + "\""));
-            footer.Controls.Add(folder, 2, 0);
+            footer.Controls.Add(folder, 3, 0);
             layout.Controls.Add(footer, 0, 5);
 
             Controls.Add(layout);
@@ -1229,6 +1294,7 @@ try {
             menu.Items.Add(miPause);
             miPause.Click += (s, a) => { lock (eng.L) eng.Paused = !eng.Paused; eng.WakeNow(); };
             menu.Items.Add("Verificar agora", null, (s, a) => eng.WakeNow());
+            menu.Items.Add("Verificar atualização", null, (s, a) => Updater.Check(panel));
             menu.Items.Add(miStart);
             miStart.Click += (s, a) => Autostart.Set(miStart.Checked);
             menu.Items.Add(new ToolStripSeparator());
