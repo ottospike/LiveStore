@@ -106,17 +106,25 @@ namespace LiveStore
             try
             {
                 var o = Json.Parse(File.ReadAllText(ConfigPath, Encoding.UTF8));
-                c.Team = Json.Str(o, "team") ?? "";
+                c.Team = Json.Str(o, "team") ?? "rubinot";
                 c.Canais = Lst(o, "canais");
                 c.Favoritos = Lst(o, "favoritos");
                 c.Ignorar = Lst(o, "ignorar");
                 var st = Json.Get(o, "soTibia"); if (st is bool) c.SoTibia = (bool)st;
-                int n; if (int.TryParse(Json.Str(o, "checarSeg"), out n)) c.ChecarSeg = Math.Max(20, n);
+                int n; if (int.TryParse(Json.Str(o, "checarSeg"), out n)) c.ChecarSeg = Math.Min(3600, Math.Max(20, n));
                 c.Navegador = Json.Str(o, "navegador") ?? "";
             }
-            catch (Exception e) { App.Log("config.json inválido, usando padrão: " + e.Message); c.Canais.AddRange(CanaisPadrao); }
+            catch (Exception e)
+            {
+                // JSON inválido (ex.: salvando no Notepad): mantém a última config boa em vez de zerar favoritos/ignorar
+                App.Log("config.json inválido, usando a última versão válida: " + e.Message);
+                if (lastGood != null) return lastGood;
+                c.Canais.AddRange(CanaisPadrao);
+            }
+            lastGood = c;
             return c;
         }
+        static Config lastGood;
         static string ConfigPath { get { return App.ConfigFile; } }
         static List<string> Lst(object o, string k)
         {
@@ -147,8 +155,8 @@ namespace LiveStore
         [StructLayout(LayoutKind.Sequential)]
         struct EXT { public BASIC Basic; public IOC Io; public UIntPtr a, b, c, d; }
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr CreateJobObject(IntPtr a, string n);
-        [DllImport("kernel32.dll")] static extern bool SetInformationJobObject(IntPtr job, int cls, ref EXT info, uint len);
-        [DllImport("kernel32.dll")] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr proc);
+        [DllImport("kernel32.dll", SetLastError = true)] static extern bool SetInformationJobObject(IntPtr job, int cls, ref EXT info, uint len);
+        [DllImport("kernel32.dll", SetLastError = true)] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr proc);
         static IntPtr handle = IntPtr.Zero;
 
         public static void Add(Process p)
@@ -160,11 +168,13 @@ namespace LiveStore
                     handle = CreateJobObject(IntPtr.Zero, null);
                     var info = new EXT();
                     info.Basic.LimitFlags = 0x2000; // KILL_ON_JOB_CLOSE
-                    SetInformationJobObject(handle, 9, ref info, (uint)Marshal.SizeOf(typeof(EXT)));
+                    if (!SetInformationJobObject(handle, 9, ref info, (uint)Marshal.SizeOf(typeof(EXT))))
+                        App.Log("Aviso: job object não configurado (erro " + Marshal.GetLastWin32Error() + ").");
                 }
-                AssignProcessToJobObject(handle, p.Handle);
+                if (!AssignProcessToJobObject(handle, p.Handle))
+                    App.Log("Aviso: navegador fora do job object (erro " + Marshal.GetLastWin32Error() + "); será fechado manualmente.");
             }
-            catch { }
+            catch (Exception e) { App.Log("Aviso: job object: " + e.Message); }
         }
     }
 
@@ -228,15 +238,21 @@ namespace LiveStore
             var msg = new Dictionary<string, object> { { "id", id }, { "method", method }, { "params", prms ?? new Dictionary<string, object>() } };
             if (session != null) msg["sessionId"] = session;
             var bytes = Encoding.UTF8.GetBytes(Json.Ser(msg));
-            sendLock.Wait();
-            try { ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, CancellationToken.None).Wait(10000); }
-            finally { sendLock.Release(); }
             try
             {
-                if (!tcs.Task.Wait(timeoutMs)) { lock (lk) pending.Remove(id); throw new Exception("timeout em " + method); }
+                sendLock.Wait();
+                try
+                {
+                    // se o envio travar, a conexão fica inutilizável: derruba para o motor relançar o navegador
+                    if (!ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, CancellationToken.None).Wait(10000))
+                    { Dispose(); throw new Exception("timeout enviando " + method); }
+                }
+                finally { sendLock.Release(); }
+                if (!tcs.Task.Wait(timeoutMs)) throw new Exception("timeout em " + method);
+                return tcs.Task.Result;
             }
             catch (AggregateException ae) { throw ae.InnerException; }
-            return tcs.Task.Result;
+            finally { lock (lk) pending.Remove(id); }
         }
 
         public void Dispose() { try { ws.Abort(); ws.Dispose(); } catch { } Closed = true; }
@@ -260,6 +276,13 @@ namespace LiveStore
                 pf86 + @"\Microsoft\Edge\Application\msedge.exe",
                 pf + @"\Microsoft\Edge\Application\msedge.exe"
             };
+            if (!string.IsNullOrEmpty(custom))
+            {
+                // só aceita um executável de navegador Chromium conhecido
+                var name = Path.GetFileName(custom).ToLowerInvariant();
+                if (name != "chrome.exe" && name != "msedge.exe" && name != "brave.exe")
+                    throw new Exception("\"navegador\" no config.json deve apontar para chrome.exe, msedge.exe ou brave.exe.");
+            }
             foreach (var p in c) if (!string.IsNullOrEmpty(p) && File.Exists(p)) return p;
             throw new Exception("Chrome ou Edge não encontrado. Defina \"navegador\" no config.json.");
         }
@@ -268,8 +291,7 @@ namespace LiveStore
         {
             Directory.CreateDirectory(App.Profile);
             var portFile = Path.Combine(App.Profile, "DevToolsActivePort");
-            foreach (var f in new[] { "DevToolsActivePort", "SingletonLock", "SingletonCookie", "SingletonSocket" })
-                try { File.Delete(Path.Combine(App.Profile, f)); } catch { }
+            try { File.Delete(portFile); } catch { }
 
             var args = new List<string> {
                 "--user-data-dir=\"" + App.Profile + "\"",
@@ -288,23 +310,34 @@ namespace LiveStore
             var psi = new ProcessStartInfo(FindExe(customExe), string.Join(" ", args)) { UseShellExecute = false, CreateNoWindow = true };
             var b = new Browser { Proc = Process.Start(psi) };
             Job.Add(b.Proc);
-
-            var sw = Stopwatch.StartNew();
-            while (!File.Exists(portFile))
+            try
             {
-                if (b.Proc.HasExited) throw new Exception("o navegador fechou ao iniciar (perfil em uso?)");
-                if (sw.ElapsedMilliseconds > 20000) { b.Kill(); throw new Exception("navegador não respondeu"); }
-                Thread.Sleep(150);
+                var sw = Stopwatch.StartNew();
+                while (!File.Exists(portFile))
+                {
+                    if (b.Proc.HasExited) throw new Exception("o navegador fechou ao iniciar (perfil em uso?)");
+                    if (sw.ElapsedMilliseconds > 20000) throw new Exception("navegador não respondeu");
+                    Thread.Sleep(150);
+                }
+                string[] lines = null;
+                for (int i = 0; i < 20; i++)
+                {
+                    try { lines = File.ReadAllLines(portFile); if (lines.Length >= 2) break; } catch { }
+                    Thread.Sleep(100);
+                }
+                if (lines == null || lines.Length < 2) throw new Exception("não foi possível ler a porta do navegador");
+                b.Cdp = Cdp.Connect("ws://127.0.0.1:" + lines[0].Trim() + lines[1].Trim());
+                return b;
             }
-            string[] lines = null;
-            for (int i = 0; i < 20; i++)
+            catch
             {
-                try { lines = File.ReadAllLines(portFile); if (lines.Length >= 2) break; } catch { }
-                Thread.Sleep(100);
+                // nunca deixa um Chrome órfão segurando o perfil
+                if (b.Cdp != null) b.Cdp.Dispose();
+                b.Kill();
+                try { b.Proc.WaitForExit(3000); } catch { }
+                b.Proc.Dispose();
+                throw;
             }
-            if (lines == null || lines.Length < 2) { b.Kill(); throw new Exception("não foi possível ler a porta do navegador"); }
-            b.Cdp = Cdp.Connect("ws://127.0.0.1:" + lines[0].Trim() + lines[1].Trim());
-            return b;
         }
 
         public string[] GetAuth()
@@ -328,6 +361,7 @@ namespace LiveStore
         {
             if (Cdp != null) { try { Cdp.Send("Browser.close", null, null, 3000); } catch { } Cdp.Dispose(); }
             try { if (!Proc.WaitForExit(4000)) Kill(); } catch { }
+            try { Proc.Dispose(); } catch { }
         }
     }
 
@@ -350,6 +384,7 @@ namespace LiveStore
             var req = (HttpWebRequest)WebRequest.Create(GQL);
             req.Method = "POST";
             req.Timeout = 15000;
+            req.ReadWriteTimeout = 15000;
             req.ContentType = "application/json";
             req.Headers.Add("Client-ID", CID);
             var body = Encoding.UTF8.GetBytes(Json.Ser(new Dictionary<string, object> { { "query", query }, { "variables", vars } }));
@@ -391,6 +426,7 @@ namespace LiveStore
                         if (p != null) all[p.Login] = p;
                     }
                 }
+                catch (WebException) { throw; } // queda de rede: tratada pelo motor
                 catch (Exception e) { App.Log("Aviso (team): " + e.Message); }
             }
             var logins = cfg.Canais.Concat(cfg.Favoritos).Distinct().Where(l => !all.ContainsKey(l)).ToList();
@@ -430,12 +466,12 @@ try {
   if (m) m.click();
   var bonus = false;
   var ic = q('.claimable-bonus__icon');
-  var b = (ic && ic.closest('button')) || q('button[aria-label*=""Claim Bonus""]') || q('button[aria-label*=""Resgatar""]');
+  var b = (ic && ic.closest('button')) || q('button[aria-label*=""Claim Bonus""]') || q('button[aria-label*=""Resgatar bônus""]');
   if (b) { b.click(); bonus = true; }
   var v = q('video');
   if (v && v.paused) { try { v.play(); } catch (e) {} }
   var bal = q('[data-test-selector=""balance-string""]');
-  return JSON.stringify({ t: v ? v.currentTime : -1, bonus: bonus, saldo: bal ? bal.textContent : '' });
+  return JSON.stringify({ t: v ? v.currentTime : -1, bonus: bonus, saldo: bal ? bal.textContent : '', path: location.pathname });
 })()";
 
         public readonly object L = new object();
@@ -460,7 +496,12 @@ try {
         public void Start() { th = new Thread(Run) { IsBackground = true }; th.Start(); }
         public void Enqueue(Action a) { queue.Enqueue(a); wake.Set(); }
         public void WakeNow() { wake.Set(); }
-        public void Stop() { stop = true; wake.Set(); if (th != null) th.Join(6000); CloseBrowser(); }
+        public void Stop()
+        {
+            stop = true; wake.Set();
+            // só mexe no navegador se a thread do motor terminou; senão o job object mata o Chrome quando o app sair
+            if (th == null || th.Join(8000)) CloseBrowser();
+        }
 
         void Run()
         {
@@ -473,16 +514,26 @@ try {
                     try { a(); } catch (Exception e) { App.Log("Aviso: " + e.Message); }
                 }
                 if (stop) break;
-                try { Tick(); lock (L) LastError = null; }
+                try { Tick(); lock (L) LastError = null; errors = 0; }
                 catch (Exception e)
                 {
+                    errors++;
                     App.Log("Aviso: " + e.Message);
                     lock (L) LastError = e.Message;
-                    if (br != null && br.Cdp != null && br.Cdp.Closed) CloseBrowser();
+                    // navegador morreu, ou aba travada/crashada por 3 ciclos seguidos: relança do zero
+                    if (br != null && (br.Cdp == null || br.Cdp.Closed || errors >= 3))
+                    {
+                        if (errors >= 3) App.Log("Muitas falhas seguidas, reiniciando o navegador.");
+                        CloseBrowser();
+                        errors = 0;
+                    }
                 }
-                wake.WaitOne(TimeSpan.FromSeconds(cfg.ChecarSeg));
+                // com erro (ex.: internet caiu), tenta de novo mais rápido
+                wake.WaitOne(TimeSpan.FromSeconds(errors > 0 || netDown ? 20 : cfg.ChecarSeg));
             }
         }
+        int errors;
+        bool netDown;
 
         void CloseBrowser()
         {
@@ -497,6 +548,12 @@ try {
             if (br != null && !br.Cdp.Closed) return;
             CloseBrowser();
             br = Browser.Launch(true, null, cfg.Navegador);
+            try { SetupBrowser(); }
+            catch { CloseBrowser(); throw; } // nunca fica com navegador "meio pronto"
+        }
+
+        void SetupBrowser()
+        {
             var auth = br.GetAuth();
             if (auth == null)
             {
@@ -549,7 +606,27 @@ try {
             EnsureBrowser();
             if (br == null) return;
 
-            var lives = Twitch.FetchLive(cfg);
+            // sessão ainda válida? (a Twitch pode deslogar a conta a qualquer momento)
+            var auth = br.GetAuth();
+            if (auth == null)
+            {
+                App.Log("A sessão da Twitch expirou. Clique em \"Entrar na Twitch\" de novo.");
+                CloseBrowser();
+                lock (L) NeedLogin = true;
+                return;
+            }
+
+            List<Partner> lives;
+            try { lives = Twitch.FetchLive(cfg); }
+            catch (WebException e)
+            {
+                if (!netDown) App.Log("Sem conexão com a Twitch (" + e.Message + "). Tentando de novo a cada 20 s...");
+                netDown = true;
+                lock (L) LastError = "sem conexão com a Twitch";
+                return;
+            }
+            bool recovered = netDown;
+            if (netDown) { netDown = false; App.Log("Conexão com a Twitch restabelecida."); }
             lock (L) { Lives = lives; LastCheck = DateTime.Now; }
 
             var alvo = Choose(lives, cur == null ? null : cur.Login, forced);
@@ -565,11 +642,21 @@ try {
                 return;
             }
             lock (L) { Current.Viewers = alvo.Viewers; Current.Title = alvo.Title; Current.Game = alvo.Game; }
+            if (recovered) { App.Log("Recarregando a live após a queda de conexão."); Go(alvo); return; }
 
             var res = Page("Runtime.evaluate", new { expression = PAGE_TICK, returnByValue = true });
             var st = Json.Parse(Json.Str(res, "result", "value") ?? "{}");
             double t; double.TryParse(Json.Str(st, "t"), NumberStyles.Float, CultureInfo.InvariantCulture, out t);
             bool bonus = Json.Get(st, "bonus") is bool && (bool)Json.Get(st, "bonus");
+            // raid / redirecionamento: a Twitch levou a aba para outro canal
+            var pathNow = (Json.Str(st, "path") ?? "").Trim('/').ToLowerInvariant();
+            if (pathNow != alvo.Login)
+            {
+                App.Log("A aba saiu de " + alvo.Nome + " (foi para /" + pathNow + ", provavelmente raid). Voltando para um parceiro.");
+                lock (L) Current = null; // força nova escolha no próximo ciclo
+                WakeNow();
+                return;
+            }
             double lastT; lock (L) lastT = VideoT;
             bool ok = t > 0 && t > lastT;
             stalls = ok ? 0 : stalls + 1;
@@ -586,24 +673,27 @@ try {
         // ── ações pedidas pelo painel (rodam na thread do motor) ──
         public void RequestLogin()
         {
+            lock (L) { if (LoggingIn) return; LoggingIn = true; } // evita abrir várias janelas de login
             Enqueue(() =>
             {
-                CloseBrowser();
-                lock (L) LoggingIn = true;
-                App.Log("Abrindo janela da Twitch. Entre na sua conta; ela fecha sozinha quando der certo.");
-                using (var b = Browser.Launch(false, "https://www.twitch.tv/login", cfg.Navegador))
+                try
                 {
-                    var had = b.GetAuth();
-                    if (had != null) App.Log("Já conectado como " + had[1] + ". Pode fechar a janela.");
-                    for (int i = 0; i < 900 && !stop && !b.Cdp.Closed; i++)
+                    CloseBrowser();
+                    App.Log("Abrindo janela da Twitch. Entre na sua conta; ela fecha sozinha quando der certo.");
+                    using (var b = Browser.Launch(false, "https://www.twitch.tv/login", cfg.Navegador))
                     {
-                        string[] a = null;
-                        try { a = b.GetAuth(); } catch { }
-                        if (a != null && had == null) { App.Log("Conectado como " + a[1] + "."); Thread.Sleep(1500); break; }
-                        Thread.Sleep(1000);
+                        var had = b.GetAuth();
+                        if (had != null) App.Log("Já conectado como " + had[1] + ". Pode fechar a janela.");
+                        for (int i = 0; i < 900 && !stop && !b.Cdp.Closed; i++)
+                        {
+                            string[] a = null;
+                            try { a = b.GetAuth(); } catch { }
+                            if (a != null && had == null) { App.Log("Conectado como " + a[1] + "."); Thread.Sleep(1500); break; }
+                            Thread.Sleep(1000);
+                        }
                     }
                 }
-                lock (L) { NeedLogin = false; LoggingIn = false; }
+                finally { lock (L) { NeedLogin = false; LoggingIn = false; } }
             });
         }
 
@@ -630,15 +720,18 @@ try {
     {
         const string KEY = @"Software\Microsoft\Windows\CurrentVersion\Run";
         const string NAME = "LiveStore";
+        static string Expected { get { return "\"" + Application.ExecutablePath + "\" --tray"; } }
+        // só conta como ativo se apontar para ESTE exe (se o exe mudou de pasta, aparece desmarcado)
         public static bool Get()
         {
-            using (var k = Registry.CurrentUser.OpenSubKey(KEY)) return k != null && k.GetValue(NAME) != null;
+            using (var k = Registry.CurrentUser.OpenSubKey(KEY))
+                return k != null && string.Equals(k.GetValue(NAME) as string, Expected, StringComparison.OrdinalIgnoreCase);
         }
         public static void Set(bool on)
         {
             using (var k = Registry.CurrentUser.CreateSubKey(KEY))
             {
-                if (on) k.SetValue(NAME, "\"" + Application.ExecutablePath + "\" --tray");
+                if (on) k.SetValue(NAME, Expected);
                 else k.DeleteValue(NAME, false);
             }
         }
@@ -656,6 +749,7 @@ try {
         readonly PictureBox pic = new PictureBox();
         readonly TextBox txtLog = new TextBox();
         DateTime lastListUpdate;
+        Font boldFont;
 
         public Panel(Engine e)
         {
@@ -703,8 +797,8 @@ try {
             chkStart.Text = "Iniciar com o Windows"; Place(chkStart, 172, 323, 170, 22);
             chkStart.Checked = Autostart.Get();
             chkStart.CheckedChanged += (s, a) => Autostart.Set(chkStart.Checked);
-            Btn(btnCfg, "Config", 380, 320, 80, (s, a) => Process.Start("notepad.exe", "\"" + App.ConfigFile + "\""));
-            Btn(btnLog, "Pasta", 470, 320, 80, (s, a) => Process.Start("explorer.exe", "\"" + App.Data + "\""));
+            Btn(btnCfg, "Config", 380, 320, 80, (s, a) => Process.Start(Path.Combine(Environment.SystemDirectory, "notepad.exe"), "\"" + App.ConfigFile + "\""));
+            Btn(btnLog, "Pasta", 470, 320, 80, (s, a) => Process.Start(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"), "\"" + App.Data + "\""));
 
             pic.SizeMode = PictureBoxSizeMode.Zoom; pic.BorderStyle = BorderStyle.FixedSingle; pic.BackColor = Color.Black;
             Place(pic, 10, 356, 300, 169);
@@ -763,7 +857,7 @@ try {
                 foreach (var p in s.Lives)
                 {
                     var it = new ListViewItem(new[] { p.Nome, p.Viewers.ToString(), p.Title }) { Tag = p.Login };
-                    if (s.Current != null && p.Login == s.Current.Login) it.Font = new Font(lv.Font, FontStyle.Bold);
+                    if (s.Current != null && p.Login == s.Current.Login) it.Font = boldFont ?? (boldFont = new Font(lv.Font, FontStyle.Bold));
                     lv.Items.Add(it);
                 }
                 lv.EndUpdate();
@@ -795,7 +889,13 @@ try {
 
         public TrayApp(bool startHidden, bool firstRun)
         {
-            if (firstRun) { Autostart.Set(true); App.Log("Primeira execução: ativado \"Iniciar com o Windows\" (desligue no painel se quiser)."); }
+            if (firstRun)
+            {
+                var r = MessageBox.Show("Quer que o LiveStore inicie junto com o Windows?\n\nVocê pode mudar isso depois no painel.",
+                    "LiveStore", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+                Autostart.Set(r == DialogResult.Yes);
+                App.Log("Iniciar com o Windows: " + (r == DialogResult.Yes ? "ativado" : "desativado") + ".");
+            }
 
             miStatus.Enabled = false;
             var menu = new ContextMenuStrip();
@@ -948,6 +1048,7 @@ try {
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
                 Application.ThreadException += (s, e) => App.Log("Erro na interface: " + e.Exception.Message);
+                AppDomain.CurrentDomain.UnhandledException += (s, e) => App.Log("Erro fatal: " + e.ExceptionObject);
                 bool firstRun = !File.Exists(marker);
                 try { File.WriteAllText(marker, DateTime.Now.ToString("o")); } catch { }
                 Application.Run(new TrayApp(args.Contains("--tray"), firstRun));
