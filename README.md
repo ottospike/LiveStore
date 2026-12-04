@@ -74,7 +74,7 @@ O app consulta a API pública da Twitch (`gql.twitch.tv`) sem usar a sua conta:
 1. os membros da Twitch Team `rubinot`;
 2. os canais listados em `canais` no `config.json`.
 
-Ele fica com quem está **ao vivo** com `!rubinot` no título e escolhe a live com mais viewers. Seus favoritos têm prioridade. Ele continua na mesma live enquanto ela durar e troca sozinho quando:
+Ele fica com quem está **ao vivo** com `!rubinot` no título e vai para a live com mais viewers. Seus favoritos têm prioridade. Para não perder os blocos de 5 min que o RubinOT credita por canal, ele só troca para uma live maior quando ela tem pelo menos 15% mais viewers e ele já está há 10 min na atual. Ele também troca sozinho quando:
 
 - a live acaba;
 - o streamer sai de Tibia;

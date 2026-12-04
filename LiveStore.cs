@@ -990,9 +990,20 @@ try {
             if (lives.Count == 0) return null;
             if (forced != null) { var f = lives.FirstOrDefault(x => x.Login == forced); if (f != null) return f; }
             foreach (var fav in cfg.Favoritos) { var f = lives.FirstOrDefault(x => x.Login == fav); if (f != null) return f; }
+            var top = lives[0]; // a lista já vem ordenada por viewers (maior primeiro)
             var cur = lives.FirstOrDefault(x => x.Login == atual);
-            if (cur != null) return cur; // estabilidade: não fica pulando de live
-            return lives[0];
+            if (cur == null || cur == top) return top;
+            // vai para a live com mais viewers, mas sem ficar pulando: o RubinOT credita em blocos de 5 min por canal,
+            // então só troca se a outra tiver 15% a mais e já estivermos há 10 min nesta
+            DateTime since; lock (L) since = WatchStart;
+            bool muitoMaior = top.Viewers >= cur.Viewers * 1.15;
+            bool tempoMinimo = (DateTime.Now - since).TotalMinutes >= 10;
+            if (muitoMaior && tempoMinimo)
+            {
+                App.Log("Trocando para a live com mais viewers: " + top.Nome + " (" + top.Viewers + " contra " + cur.Viewers + ").");
+                return top;
+            }
+            return cur;
         }
 
         volatile LightWatcher light;
@@ -1285,7 +1296,7 @@ try {
     // ───────────────────────── Atualização (sempre pergunta; só instala .exe assinado pela chave do autor) ─────────────────────────
     static class Updater
     {
-        public const string Version = "1.9";
+        public const string Version = "1.10";
         const string Repo = "ottospike/LiveStore";
         const string Api = "https://api.github.com/repos/" + Repo + "/releases/latest";
         const string Page = "https://github.com/" + Repo + "/releases/latest";
