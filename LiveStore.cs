@@ -99,8 +99,8 @@ namespace LiveStore
         // o RubinOT só conta Live Coins em lives com "!rubinot" no título (regra da Live Store)
         public bool ExigirRubinot = true;
         public int ChecarSeg = 60;
-        // EXPERIMENTAL: sem navegador (presença no chat + pedidos de vídeo por requisição)
-        public bool ModoLeve = false;
+        // Modo leve (padrão): sem navegador, presença no chat + pedidos de vídeo. Confirmado que conta Live Coins.
+        public bool ModoLeve = true;
         public string Navegador = "";
 
         // Lista de canais de drops do RubinOT (copiada da lista do app original, sem canais "boost" e sem o canal oculto).
@@ -815,7 +815,20 @@ try {
         public List<Partner> Lives = new List<Partner>();
         public DateTime WatchStart, LastCheck;
         public double VideoT = -1;
-        public bool VideoOk, Paused, NeedLogin, LoggingIn;
+        public bool VideoOk, Paused, NeedLogin, LoggingIn, LightMode, ChatOk;
+
+        // liga/desliga o modo leve (grava no config.json; o motor troca no próximo ciclo)
+        public void SetModoLeve(bool on)
+        {
+            Enqueue(() =>
+            {
+                var c = Config.Load();
+                if (c.ModoLeve == on) return;
+                c.ModoLeve = on;
+                c.Save();
+                App.Log(on ? "Modo leve ligado (sem navegador)." : "Modo navegador ligado (resgata bônus de pontos).");
+            });
+        }
         public int Bonus;
         public string Forced;
 
@@ -975,7 +988,7 @@ try {
 
         void TickLeve(bool paused, bool needLogin, string forced, Partner cur)
         {
-            if (br != null) { CloseBrowser(); cur = null; App.Log("Modo leve (experimental) ligado: navegador invisível fechado."); }
+            if (br != null) { CloseBrowser(); cur = null; App.Log("Modo leve ligado: navegador invisível fechado."); }
             if (paused)
             {
                 if (light != null) { light.Dispose(); light = null; App.Log("Pausado."); }
@@ -1003,7 +1016,7 @@ try {
                     leveToken = a[0]; leveLogin = a[1];
                     lock (L) Account = a[1];
                 }
-                App.Log("Modo leve (experimental): sem navegador. Conta: " + leveLogin + ".");
+                App.Log("Modo leve (sem navegador). Conta: " + leveLogin + ".");
             }
             if (light == null) light = new LightWatcher(leveToken, leveLogin);
             if (light.AuthFailed)
@@ -1037,13 +1050,15 @@ try {
                 var secs = light.Seconds;
                 VideoT = secs > 0 ? secs : -1;
                 VideoOk = light.HealthyFor(alvo.Login);
-                Saldo = light.ChatJoined ? "chat ✓ (modo leve)" : "chat… (modo leve)";
+                Saldo = "";
+                ChatOk = light.ChatJoined;
             }
         }
 
         void Tick()
         {
             cfg = Config.Load();
+            lock (L) LightMode = cfg.ModoLeve;
             bool paused, needLogin; string forced; Partner cur;
             lock (L) { paused = Paused; needLogin = NeedLogin; forced = Forced; cur = Current; }
 
@@ -1473,6 +1488,7 @@ try {
         readonly UiPill status = new UiPill(), pinned = new UiPill();
         readonly UiButton login = new UiButton(), pause = new UiButton(), print = new UiButton(), open = new UiButton();
         readonly CheckBox start = new CheckBox();
+        readonly CheckBox leve = new CheckBox();
         readonly LiveList lives = new LiveList();
         readonly PictureBox preview = new PictureBox();
         readonly RichTextBox log = new RichTextBox();
@@ -1639,7 +1655,7 @@ try {
             lower.Controls.Add(logCard, 1, 0);
             layout.Controls.Add(lower, 0, 4);
 
-            var footer = Grid(new[] { 58f, 16f, 13f, 13f }, 0);
+            var footer = Grid(new[] { 29f, 29f, 16f, 13f, 13f }, 0);
             footer.Padding = new Padding(2, 3, 0, 3);
             start.Dock = DockStyle.Fill;
             start.Margin = Padding.Empty;
@@ -1649,15 +1665,23 @@ try {
             start.Checked = Autostart.Get();
             start.Click += (s, a) => Autostart.Set(start.Checked);
             footer.Controls.Add(start, 0, 0);
+            leve.Dock = DockStyle.Fill;
+            leve.Margin = Padding.Empty;
+            leve.Text = "Modo leve (sem navegador)";
+            leve.FlatStyle = FlatStyle.Flat;
+            leve.FlatAppearance.CheckedBackColor = Ui.PurpleDark;
+            leve.Click += (s, a) => eng.SetModoLeve(leve.Checked);
+            tips.SetToolTip(leve, "Ligado: quase não usa memória nem internet, e as Live Coins contam igual.\nDesligado: usa o navegador invisível e também resgata o bônus de pontos do canal.");
+            footer.Controls.Add(leve, 1, 0);
             var config = Button(new UiButton(), "Config", (s, a) => App.Start(Path.Combine(Environment.SystemDirectory, "notepad.exe"), "\"" + App.ConfigFile + "\""));
             config.Margin = new Padding(0, 0, 8, 0);
             upd = Button(new UiButton(), "Atualizar", (s, a) => Updater.InstallAvailable(this));
             upd.Margin = new Padding(0, 0, 8, 0);
             upd.Visible = false; // só aparece quando existe versão nova
-            footer.Controls.Add(upd, 1, 0);
-            footer.Controls.Add(config, 2, 0);
+            footer.Controls.Add(upd, 2, 0);
+            footer.Controls.Add(config, 3, 0);
             var folder = Button(new UiButton(), "Pasta", (s, a) => App.Start(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"), "\"" + App.Data + "\""));
-            footer.Controls.Add(folder, 3, 0);
+            footer.Controls.Add(folder, 4, 0);
             layout.Controls.Add(footer, 0, 5);
 
             Controls.Add(layout);
@@ -1809,7 +1833,9 @@ try {
             pause.Text = s.Paused ? "Retomar" : "Pausar";
             login.Primary = s.NeedLogin;
             login.Enabled = !s.LoggingIn;
-            open.Enabled = print.Enabled = s.ChannelLogin != null;
+            open.Enabled = s.ChannelLogin != null;
+            print.Enabled = s.ChannelLogin != null && !s.LightMode; // no modo leve não há aba para fotografar
+            if (!leve.Focused && leve.Checked != s.LightMode) leve.Checked = s.LightMode;
 
             if (s.LastCheck != lastListUpdate)
             {
@@ -1851,7 +1877,7 @@ try {
             public List<Partner> Lives;
             public DateTime LastCheck;
             public int Bonus, Viewers;
-            public bool Paused, NeedLogin, LoggingIn;
+            public bool Paused, NeedLogin, LoggingIn, LightMode;
             public Color Tone, Tint, VideoColor, IconColor;
         }
 
@@ -1860,6 +1886,7 @@ try {
         readonly ContextMenuStrip menu = new ContextMenuStrip();
         readonly ToolStripMenuItem miStatus = new ToolStripMenuItem(), miPause = new ToolStripMenuItem("Pausar");
         readonly ToolStripMenuItem miStart = new ToolStripMenuItem("Iniciar com o Windows") { CheckOnClick = true };
+        readonly ToolStripMenuItem miLeve = new ToolStripMenuItem("Modo leve (sem navegador)");
         readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = 1000 };
         readonly Dictionary<Color, Icon> icons = new Dictionary<Color, Icon>();
         readonly Font defaultItemFont;
@@ -1896,9 +1923,11 @@ try {
             menu.Items.Add("Verificar atualização", null, (s, a) => Updater.Check(panel));
             menu.Items.Add(miStart);
             miStart.Click += (s, a) => { Autostart.Set(miStart.Checked); panel.SyncAutostart(); };
+            menu.Items.Add(miLeve);
+            miLeve.Click += (s, a) => { bool on; lock (eng.L) on = !eng.LightMode; eng.SetModoLeve(on); };
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("Sair", null, (s, a) => Quit());
-            menu.Opening += (s, a) => { miStart.Checked = Autostart.Get(); };
+            menu.Opening += (s, a) => { miStart.Checked = Autostart.Get(); lock (eng.L) miLeve.Checked = eng.LightMode; };
 
             panel = new Panel(eng, Ico(Ui.Accent));
             GC.KeepAlive(panel.Handle); // permite BeginInvoke mesmo com o painel ainda escondido
@@ -1990,7 +2019,7 @@ try {
             {
                 s.Account = eng.Account; s.Lives = eng.Lives; s.LastCheck = eng.LastCheck;
                 s.Bonus = eng.Bonus; s.Paused = eng.Paused; s.NeedLogin = eng.NeedLogin; s.LoggingIn = eng.LoggingIn;
-                s.Saldo = eng.Saldo; s.Forced = eng.Forced;
+                s.Saldo = eng.Saldo; s.Forced = eng.Forced; s.LightMode = eng.LightMode;
                 var cur = eng.Current;
                 if (cur != null)
                 {
@@ -2018,7 +2047,14 @@ try {
                 else SetState(s, "Aguardando", "Nenhum parceiro ao vivo em Tibia", Ui.Amber, Ui.AmberDark, Color.Goldenrod);
 
                 s.VideoColor = Ui.Muted;
-                if (cur == null) s.VideoText = "Vídeo: —";
+                if (s.LightMode)
+                {
+                    if (cur == null) s.VideoText = "Modo leve";
+                    else if (eng.VideoT < 0) { s.VideoText = "Modo leve: conectando…"; s.VideoColor = Ui.Amber; }
+                    else if (eng.VideoOk) { s.VideoText = "Modo leve: vídeo ✓ · chat " + (eng.ChatOk ? "✓" : "…"); s.VideoColor = Ui.Green; }
+                    else { s.VideoText = "Modo leve: vídeo sem resposta · tentando de novo"; s.VideoColor = Ui.Amber; }
+                }
+                else if (cur == null) s.VideoText = "Vídeo: —";
                 else if (eng.VideoT < 0) { s.VideoText = "Vídeo: carregando"; s.VideoColor = Ui.Amber; }
                 else if (eng.VideoOk) { s.VideoText = "Vídeo: rodando OK (" + (int)eng.VideoT + " s)"; s.VideoColor = Ui.Green; }
                 else { s.VideoText = "Vídeo: parado · recarga automática"; s.VideoColor = Ui.Amber; }

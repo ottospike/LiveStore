@@ -3,9 +3,9 @@
 App de bandeja para Windows que deixa sua conta da Twitch assistindo, em segundo plano, lives de parceiros do **RubinOT** (Tibia). Serve para acumular Live Coins e pontos de canal sem deixar uma aba aberta.
 
 - **Um arquivo só** (`LiveStore.exe`, ~80 KB). Não tem instalador e não pede admin.
-- Usa o **Chrome ou Edge que você já tem**, invisível (headless), mudo e em 160p.
+- **Modo leve (padrão):** não abre navegador nenhum. Fica no chat da live com a sua conta e pede o vídeo como o player faz, a cada 20 s, sem baixar o vídeo. Usa ~35 MB de memória e poucos MB de internet por dia. Testado: as Live Coins contam igual.
+- **Modo navegador (opcional):** usa o **Chrome ou Edge que você já tem**, invisível, mudo e em 160p (~480 MB). É o único que também resgata o bônus de pontos do canal.
 - Escolhe sozinho uma live de Tibia/RubinOT com mais viewers e troca quando ela acaba.
-- Resgata o bônus de pontos do canal.
 - Ícone roxo na bandeja, com uma bolinha de status: verde = assistindo, amarela = aguardando, vermelha = sem login ou erro, cinza = pausado.
 - Painel com a lista de quem está ao vivo, um canal fixo opcional e "Print da aba", que mostra o que o navegador invisível está exibindo.
 - Notificações do Windows quando a conta desconecta, quando a internet cai e quando há atualização.
@@ -14,7 +14,7 @@ App de bandeja para Windows que deixa sua conta da Twitch assistindo, em segundo
 
 ## Privacidade
 
-- Fala **apenas com a Twitch** (`gql.twitch.tv` e `twitch.tv`). A exceção é a busca por atualização, explicada abaixo, que consulta o GitHub.
+- Fala **apenas com a Twitch** (`gql.twitch.tv`, `twitch.tv`, o chat `irc-ws.chat.twitch.tv` e o vídeo `usher.ttvnw.net`). A exceção é a busca por atualização, explicada abaixo, que consulta o GitHub.
 - Não tem telemetria, servidor local nem "boost" de outros canais.
 - Seu login fica num perfil de navegador separado, em `%LOCALAPPDATA%\LiveStore\perfil`, e não sai do seu PC.
 
@@ -59,6 +59,7 @@ Os arquivos ficam em `%LOCALAPPDATA%\LiveStore\config.json`. O botão **Config**
 | `soTibia` | Só assiste lives em Tibia ou com "Rubin" no título (padrão `true`) |
 | `exigirRubinot` | Só assiste lives com `!rubinot` no título, a regra do RubinOT para contar Live Coins (padrão `true`) |
 | `checarSeg` | Intervalo entre checagens, em segundos (de 20 a 3600) |
+| `modoLeve` | `true` (padrão) = sem navegador; `false` = navegador invisível com resgate de bônus. Também dá para trocar no painel e no menu da bandeja |
 | `navegador` | Caminho manual do `chrome.exe`, `msedge.exe` ou `brave.exe`, se não for achado sozinho |
 
 Os arquivos `livestore.log` e `perfil/` ficam na mesma pasta.
