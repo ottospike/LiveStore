@@ -304,8 +304,37 @@ namespace LiveStore
         }
 
         // Janela de login SEM porta de depuração e sem flags estranhas: a Twitch bloqueia login em navegador controlado.
+        // Mata qualquer Chrome/Edge que esteja usando o perfil do LiveStore (e só esse perfil).
+        // Um navegador travado que não morreu prende a pasta e impede abrir outro ("perfil em uso").
+        public static void KillProfileOrphans()
+        {
+            try
+            {
+                var prof = App.Profile.TrimEnd('\\').ToLowerInvariant();
+                using (var q = new System.Management.ManagementObjectSearcher(
+                    "SELECT ProcessId, CommandLine FROM Win32_Process WHERE Name='chrome.exe' OR Name='msedge.exe' OR Name='brave.exe'"))
+                using (var list = q.Get())
+                {
+                    foreach (System.Management.ManagementObject o in list)
+                    {
+                        using (o)
+                        {
+                            var cl = (o["CommandLine"] as string ?? "").ToLowerInvariant();
+                            bool mine = cl.Contains("--user-data-dir=\"" + prof + "\"")
+                                     || cl.Contains("--user-data-dir=" + prof + " ")
+                                     || cl.EndsWith("--user-data-dir=" + prof);
+                            if (!mine) continue;
+                            try { using (var p = Process.GetProcessById(Convert.ToInt32(o["ProcessId"]))) { p.Kill(); p.WaitForExit(3000); } } catch { }
+                        }
+                    }
+                }
+            }
+            catch (Exception e) { App.Log("Aviso: limpeza de navegador antigo: " + e.Message); }
+        }
+
         public static Process LaunchPlain(string url, string customExe)
         {
+            KillProfileOrphans();
             Directory.CreateDirectory(App.Profile);
             var args = "--user-data-dir=\"" + App.Profile + "\" --no-first-run --no-default-browser-check --app=" + url + " --window-size=520,760";
             var p = Process.Start(new ProcessStartInfo(FindExe(customExe), args) { UseShellExecute = false });
@@ -316,6 +345,7 @@ namespace LiveStore
         public static Browser Launch(bool headless, string url, string customExe)
         {
             Directory.CreateDirectory(App.Profile);
+            KillProfileOrphans(); // garante que nenhum navegador antigo segura o perfil
             var portFile = Path.Combine(App.Profile, "DevToolsActivePort");
             try { File.Delete(portFile); } catch { }
 
@@ -368,7 +398,7 @@ namespace LiveStore
 
         public string[] GetAuth()
         {
-            var r = Cdp.Send("Storage.getCookies");
+            var r = Cdp.Send("Storage.getCookies", null, null, 10000);
             string token = null, login = null;
             foreach (var c in Json.Arr(r, "cookies"))
             {
@@ -388,6 +418,7 @@ namespace LiveStore
             if (Cdp != null) { try { Cdp.Send("Browser.close", null, null, 3000); } catch { } Cdp.Dispose(); }
             try { if (!Proc.WaitForExit(4000)) Kill(); } catch { }
             try { Proc.Dispose(); } catch { }
+            KillProfileOrphans(); // processos filhos ou travados que sobraram
         }
     }
 
@@ -640,6 +671,7 @@ try {
                 return;
             }
             lock (L) { NeedLogin = false; Account = auth[1]; }
+            lastAuthCheck = DateTime.Now;
             App.Log("Navegador headless iniciado. Conta: " + auth[1]);
 
             string targetId = null;
@@ -655,7 +687,7 @@ try {
             Page("Page.addScriptToEvaluateOnNewDocument", new { source = PAGE_SETUP });
         }
 
-        DateTime browserStart, lastNav;
+        DateTime browserStart, lastNav, lastAuthCheck;
 
         void Go(Partner p)
         {
@@ -696,8 +728,13 @@ try {
                 return;
             }
 
-            // sessão ainda válida? (a Twitch pode deslogar a conta a qualquer momento)
-            var auth = br.GetAuth();
+            // sessão ainda válida? (a Twitch pode deslogar a conta) — checado a cada 5 min
+            string[] auth = new string[0];
+            if ((DateTime.Now - lastAuthCheck).TotalMinutes >= 5)
+            {
+                try { auth = br.GetAuth(); lastAuthCheck = DateTime.Now; }
+                catch (Exception e) { App.Log("Aviso: checagem de login demorou (" + e.Message + "); tento de novo no próximo ciclo."); }
+            }
             if (auth == null)
             {
                 App.Log("A sessão da Twitch expirou. Clique em \"Entrar na Twitch\" de novo.");
@@ -784,6 +821,21 @@ try {
                 try
                 {
                     CloseBrowser();
+                    // já está logado? então não abre janela nenhuma
+                    try
+                    {
+                        using (var chk = Browser.Launch(true, null, cfg.Navegador))
+                        {
+                            var already = chk.GetAuth();
+                            if (already != null)
+                            {
+                                App.Log("Você já está conectado como " + already[1] + ". Não precisa entrar de novo.");
+                                lock (L) Account = already[1];
+                                return;
+                            }
+                        }
+                    }
+                    catch (Exception e) { App.Log("Aviso: não consegui conferir o login antes (" + e.Message + ")."); }
                     App.Log("Abrindo janela da Twitch. Entre na sua conta; ela fecha sozinha quando o login terminar (ou feche você mesmo).");
                     using (var p = Browser.LaunchPlain("https://www.twitch.tv/login", cfg.Navegador))
                     {
@@ -800,6 +852,8 @@ try {
                             bool loginPage = tl.Contains("log in") || tl.Contains("login") || tl.Contains("entrar") || tl.Contains("sign up") || tl.Contains("cadastr");
                             if (loginPage) sawLoginPage = true;
                             else if (sawLoginPage && tl.Contains("twitch")) { done = true; break; }
+                            // abriu direto na home (já estava logado): fecha sozinho depois de alguns segundos
+                            else if (!sawLoginPage && tl.Contains("twitch") && sw.Elapsed.TotalSeconds > 8) { done = true; break; }
                         }
                         if (done) { App.Log("Login detectado. Salvando a sessão..."); Thread.Sleep(3000); }
                         if (!p.HasExited)
@@ -842,7 +896,7 @@ try {
     // ───────────────────────── Atualização (sempre pergunta; só instala .exe assinado pela chave do autor) ─────────────────────────
     static class Updater
     {
-        public const string Version = "1.5";
+        public const string Version = "1.6";
         const string Repo = "ottospike/LiveStore";
         const string Api = "https://api.github.com/repos/" + Repo + "/releases/latest";
         const string Page = "https://github.com/" + Repo + "/releases/latest";
@@ -1006,7 +1060,7 @@ try {
                     catch { try { File.Move(old, path); } catch { } throw; }
 
                     // abre a versão nova, que espera este processo sair (instância única)
-                    App.Start(new ProcessStartInfo(path, "--tray --atualizado --wait-pid " + Process.GetCurrentProcess().Id) { UseShellExecute = false });
+                    App.Start(new ProcessStartInfo(path, "--atualizado --wait-pid " + Process.GetCurrentProcess().Id) { UseShellExecute = false });
                 }
                 catch (Exception e) { fail = e.Message; }
                 ui.BeginInvoke(new Action(() =>
