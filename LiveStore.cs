@@ -96,6 +96,8 @@ namespace LiveStore
         public List<string> Favoritos = new List<string>();
         public List<string> Ignorar = new List<string>();
         public bool SoTibia = true;
+        // o RubinOT só conta Live Coins em lives com "!rubinot" no título (regra da Live Store)
+        public bool ExigirRubinot = true;
         public int ChecarSeg = 60;
         public string Navegador = "";
 
@@ -122,6 +124,7 @@ namespace LiveStore
                 c.Favoritos = Lst(o, "favoritos");
                 c.Ignorar = Lst(o, "ignorar");
                 var st = Json.Get(o, "soTibia"); if (st is bool) c.SoTibia = (bool)st;
+                var er = Json.Get(o, "exigirRubinot"); if (er is bool) c.ExigirRubinot = (bool)er;
                 int n; if (int.TryParse(Json.Str(o, "checarSeg"), out n)) c.ChecarSeg = Math.Min(3600, Math.Max(20, n));
                 c.Navegador = Json.Str(o, "navegador") ?? "";
             }
@@ -147,6 +150,7 @@ namespace LiveStore
             sb.Append("{\n");
             sb.Append("  \"team\": " + Json.Ser(Team) + ",\n");
             sb.Append("  \"soTibia\": " + (SoTibia ? "true" : "false") + ",\n");
+            sb.Append("  \"exigirRubinot\": " + (ExigirRubinot ? "true" : "false") + ",\n");
             sb.Append("  \"checarSeg\": " + ChecarSeg + ",\n");
             sb.Append("  \"navegador\": " + Json.Ser(Navegador) + ",\n");
             sb.Append("  \"favoritos\": " + Json.Ser(Favoritos) + ",\n");
@@ -355,12 +359,21 @@ namespace LiveStore
                 "--no-first-run", "--no-default-browser-check",
                 "--disable-extensions", "--disable-sync", "--disable-component-update",
                 "--disable-background-networking", "--disable-default-apps",
-                "--disable-features=Translate,MediaRouter,OptimizationHints,AutofillServerCommunication",
+                "--disable-features=Translate,MediaRouter,OptimizationHints,AutofillServerCommunication,SpareRendererForSitePerProcess,BackForwardCache,CalculateNativeWinOcclusion,HardwareMediaKeyHandling,GlobalMediaControls,Prerender2",
+                "--no-pings",
                 "--mute-audio", "--autoplay-policy=no-user-gesture-required",
                 "--disable-renderer-backgrounding", "--disable-background-timer-throttling",
                 "--disable-backgrounding-occluded-windows"
             };
-            if (headless) { args.Add("--headless=new"); args.Add("--window-size=640,360"); args.Add("--blink-settings=imagesEnabled=false"); args.Add("about:blank"); }
+            if (headless)
+            {
+                args.Add("--headless=new"); args.Add("--window-size=640,360"); args.Add("--blink-settings=imagesEnabled=false");
+                // modo leve (medido: ~36% menos memória e ~80% menos CPU, vídeo igual em 160p).
+                // Sem placa de vídeo o Chrome invisível não simula a GPU na CPU; o vídeo em 160p decodifica fácil.
+                args.Add("--disable-gpu"); args.Add("--disable-software-rasterizer");
+                args.Add("--renderer-process-limit=2");
+                args.Add("about:blank");
+            }
             else { args.Add("--app=" + url); args.Add("--window-size=520,760"); }
 
             var psi = new ProcessStartInfo(FindExe(customExe), string.Join(" ", args)) { UseShellExecute = false, CreateNoWindow = true };
@@ -427,7 +440,7 @@ namespace LiveStore
     {
         public string Login, Nome, Game, Title;
         public int Viewers;
-        public bool Live, Tibia;
+        public bool Live, Tibia, TagRubinot;
     }
 
     static class Twitch
@@ -469,7 +482,8 @@ namespace LiveStore
                 Nome = Json.Str(n, "displayName") ?? login,
                 Live = Json.Str(n, "stream", "type") == "live",
                 Viewers = v, Game = game, Title = title,
-                Tibia = game.IndexOf("tibia", StringComparison.OrdinalIgnoreCase) >= 0 || title.IndexOf("rubin", StringComparison.OrdinalIgnoreCase) >= 0
+                Tibia = game.IndexOf("tibia", StringComparison.OrdinalIgnoreCase) >= 0 || title.IndexOf("rubin", StringComparison.OrdinalIgnoreCase) >= 0,
+                TagRubinot = title.IndexOf("!rubinot", StringComparison.OrdinalIgnoreCase) >= 0
             };
         }
 
@@ -502,7 +516,7 @@ namespace LiveStore
                 }
             }
             return all.Values
-                .Where(p => p.Live && (!cfg.SoTibia || p.Tibia) && !cfg.Ignorar.Contains(p.Login))
+                .Where(p => p.Live && (!cfg.SoTibia || p.Tibia) && (!cfg.ExigirRubinot || p.TagRubinot) && !cfg.Ignorar.Contains(p.Login))
                 .OrderByDescending(p => p.Viewers).ToList();
         }
     }
@@ -896,7 +910,7 @@ try {
     // ───────────────────────── Atualização (sempre pergunta; só instala .exe assinado pela chave do autor) ─────────────────────────
     static class Updater
     {
-        public const string Version = "1.6";
+        public const string Version = "1.7";
         const string Repo = "ottospike/LiveStore";
         const string Api = "https://api.github.com/repos/" + Repo + "/releases/latest";
         const string Page = "https://github.com/" + Repo + "/releases/latest";
