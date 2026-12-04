@@ -99,6 +99,8 @@ namespace LiveStore
         // o RubinOT só conta Live Coins em lives com "!rubinot" no título (regra da Live Store)
         public bool ExigirRubinot = true;
         public int ChecarSeg = 60;
+        // Modo leve (padrão): sem navegador, presença no chat + pedidos de vídeo. Confirmado que conta Live Coins.
+        public bool ModoLeve = true;
         public string Navegador = "";
 
         // Lista de canais de drops do RubinOT (copiada da lista do app original, sem canais "boost" e sem o canal oculto).
@@ -114,6 +116,7 @@ namespace LiveStore
 
         public static Config Load()
         {
+            LastLoadFailed = false;
             var c = new Config();
             if (!File.Exists(ConfigPath)) { c.Canais.AddRange(CanaisPadrao); c.Save(); return c; }
             try
@@ -127,11 +130,13 @@ namespace LiveStore
                 var er = Json.Get(o, "exigirRubinot"); if (er is bool) c.ExigirRubinot = (bool)er;
                 int n; if (int.TryParse(Json.Str(o, "checarSeg"), out n)) c.ChecarSeg = Math.Min(3600, Math.Max(20, n));
                 c.Navegador = Json.Str(o, "navegador") ?? "";
+                var ml = Json.Get(o, "modoLeve"); if (ml is bool) c.ModoLeve = (bool)ml;
             }
             catch (Exception e)
             {
                 // JSON inválido (ex.: salvando no Notepad): mantém a última config boa em vez de zerar favoritos/ignorar
                 App.Log("config.json inválido, usando a última versão válida: " + e.Message);
+                LastLoadFailed = true;
                 if (lastGood != null) return lastGood;
                 c.Canais.AddRange(CanaisPadrao);
             }
@@ -139,6 +144,7 @@ namespace LiveStore
             return c;
         }
         static Config lastGood;
+        public static bool LastLoadFailed;
         static string ConfigPath { get { return App.ConfigFile; } }
         static List<string> Lst(object o, string k)
         {
@@ -153,6 +159,7 @@ namespace LiveStore
             sb.Append("  \"exigirRubinot\": " + (ExigirRubinot ? "true" : "false") + ",\n");
             sb.Append("  \"checarSeg\": " + ChecarSeg + ",\n");
             sb.Append("  \"navegador\": " + Json.Ser(Navegador) + ",\n");
+            sb.Append("  \"modoLeve\": " + (ModoLeve ? "true" : "false") + ",\n");
             sb.Append("  \"favoritos\": " + Json.Ser(Favoritos) + ",\n");
             sb.Append("  \"ignorar\": " + Json.Ser(Ignorar) + ",\n");
             sb.Append("  \"canais\": [\n    " + string.Join(",\n    ", Canais.Select(Json.Ser)) + "\n  ]\n}\n");
@@ -521,6 +528,251 @@ namespace LiveStore
         }
     }
 
+    // ───────────────────────── Modo leve (EXPERIMENTAL): sem navegador ─────────────────────────
+    // Faz o que o site faz para contar a pessoa como espectadora, sem abrir player:
+    //  1) fica conectado no chat do canal com a conta (aparece na lista de quem está no chat);
+    //  2) a cada 20 s pede o acesso à live e busca só o cabeçalho (HEAD) de um pedaço do vídeo em 160p.
+    // Não resgata bônus de pontos (isso exige o navegador).
+    class LightWatcher : IDisposable
+    {
+        const string CID = "kimne78kx3ncx6brgo4mv6wki5h1ko";
+        readonly string token, login;
+        readonly object lk = new object();
+        readonly Random rnd = new Random();
+        string channel, okChannel;
+        DateTime lastOk = DateTime.MinValue;
+        int seconds;
+        volatile bool stop;
+        volatile ClientWebSocket ws;
+        public volatile bool AuthFailed, ChatJoined;
+        readonly Thread hls, chat;
+
+        public LightWatcher(string token, string login)
+        {
+            this.token = token; this.login = login.ToLowerInvariant();
+            hls = new Thread(HlsLoop) { IsBackground = true }; hls.Start();
+            chat = new Thread(ChatLoop) { IsBackground = true }; chat.Start();
+        }
+
+        public void SetChannel(string c)
+        {
+            lock (lk) { channel = c == null ? null : c.ToLowerInvariant(); seconds = 0; okChannel = null; }
+            ChatJoined = false;
+        }
+
+        public int Seconds { get { lock (lk) return seconds; } }
+        public bool HealthyFor(string c) { lock (lk) return okChannel == c && (DateTime.Now - lastOk).TotalSeconds < 75; }
+
+        void Sleep(int ms) { for (int i = 0; i < ms / 250 && !stop; i++) Thread.Sleep(250); }
+
+        HttpWebRequest Req(string url, string method)
+        {
+            var r = (HttpWebRequest)WebRequest.Create(url);
+            r.Method = method; r.Timeout = 15000; r.ReadWriteTimeout = 15000;
+            r.UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36";
+            return r;
+        }
+
+        string Get(string url)
+        {
+            var r = Req(url, "GET");
+            try
+            {
+                using (var resp = r.GetResponse())
+                using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8)) return sr.ReadToEnd();
+            }
+            catch (WebException e) { CloseResp(e); throw; }
+        }
+
+        void Head(string url)
+        {
+            var r = Req(url, "HEAD");
+            try { using (r.GetResponse()) { } }
+            catch (WebException e) { CloseResp(e); throw; }
+        }
+
+        object Gql(string query, object vars)
+        {
+            var r = Req("https://gql.twitch.tv/gql", "POST");
+            r.ContentType = "application/json";
+            r.Headers.Add("Client-ID", CID);
+            r.Headers.Add("Authorization", "OAuth " + token);
+            var body = Encoding.UTF8.GetBytes(Json.Ser(new Dictionary<string, object> { { "query", query }, { "variables", vars } }));
+            r.ContentLength = body.Length;
+            try
+            {
+                using (var st = r.GetRequestStream()) st.Write(body, 0, body.Length);
+                using (var resp = r.GetResponse())
+                using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8)) return Json.Parse(sr.ReadToEnd());
+            }
+            catch (WebException e) { Check401(e); throw; }
+        }
+
+        static void CloseResp(WebException e)
+        {
+            var hr = e.Response as HttpWebResponse;
+            if (hr != null) hr.Close();
+        }
+
+        void Check401(WebException e)
+        {
+            var hr = e.Response as HttpWebResponse;
+            if (hr == null) return;
+            if (hr.StatusCode == HttpStatusCode.Unauthorized) AuthFailed = true;
+            hr.Close();
+        }
+
+        static string Resolve(string baseUrl, string rel)
+        {
+            if (rel.StartsWith("http", StringComparison.OrdinalIgnoreCase)) return rel;
+            return new Uri(new Uri(baseUrl), rel).ToString();
+        }
+
+        void HlsLoop()
+        {
+            string tokChannel = null, variant = null;
+            DateTime tokAt = DateTime.MinValue;
+            bool failing = false;
+            while (!stop)
+            {
+                string ch; lock (lk) ch = channel;
+                if (ch == null) { Sleep(1000); continue; }
+                try
+                {
+                    if (variant == null || ch != tokChannel || (DateTime.Now - tokAt).TotalMinutes >= 10)
+                    {
+                        var d = Gql("query($login:String!){streamPlaybackAccessToken(channelName:$login,params:{platform:\"web\",playerBackend:\"mediaplayer\",playerType:\"site\"}){value signature}}",
+                                    new Dictionary<string, object> { { "login", ch } });
+                        var val = Json.Str(d, "data", "streamPlaybackAccessToken", "value");
+                        var sig = Json.Str(d, "data", "streamPlaybackAccessToken", "signature");
+                        if (val == null || sig == null)
+                        {
+                            var err = Json.Arr(d, "errors").Select(x => Json.Str(x, "message")).FirstOrDefault();
+                            throw new Exception("Twitch não liberou o acesso à live" + (err != null ? " (" + err + ")" : ""));
+                        }
+                        var master = Get("https://usher.ttvnw.net/api/channel/hls/" + Uri.EscapeDataString(ch) + ".m3u8?allow_source=true&player_backend=mediaplayer&playlist_include_framerate=true&p=" + rnd.Next(1000000, 9999999) +
+                                         "&sig=" + Uri.EscapeDataString(sig) + "&token=" + Uri.EscapeDataString(val));
+                        // escolhe a qualidade de menor bitrate que tenha vídeo
+                        long best = long.MaxValue; string pick = null;
+                        var lines = master.Split('\n').Select(l => l.Trim()).ToArray();
+                        for (int i = 0; i < lines.Length - 1; i++)
+                        {
+                            if (!lines[i].StartsWith("#EXT-X-STREAM-INF")) continue;
+                            if (lines[i].IndexOf("audio_only", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+                            var m = System.Text.RegularExpressions.Regex.Match(lines[i], @"BANDWIDTH=(\d+)");
+                            long bw; if (!m.Success || !long.TryParse(m.Groups[1].Value, out bw)) continue;
+                            if (bw < best && lines[i + 1].Length > 0 && !lines[i + 1].StartsWith("#")) { best = bw; pick = lines[i + 1]; }
+                        }
+                        if (pick == null) throw new Exception("lista de qualidades vazia");
+                        variant = pick; tokChannel = ch; tokAt = DateTime.Now;
+                    }
+                    var pl = Get(variant);
+                    var seg = pl.Split('\n').Select(l => l.Trim()).LastOrDefault(l => l.Length > 0 && !l.StartsWith("#"));
+                    if (seg == null) throw new Exception("lista de vídeo vazia");
+                    Head(Resolve(variant, seg));
+                    lock (lk)
+                    {
+                        if (channel == ch)
+                        {
+                            seconds = okChannel == ch ? seconds + (int)Math.Min(60, Math.Max(1, (DateTime.Now - lastOk).TotalSeconds)) : 1;
+                            okChannel = ch; lastOk = DateTime.Now;
+                        }
+                    }
+                    if (failing) { failing = false; App.Log("Modo leve: vídeo voltou a responder."); }
+                }
+                catch (Exception e)
+                {
+                    variant = null;
+                    if (!failing) { failing = true; App.Log("Modo leve: falha no vídeo (" + e.Message + "). Tentando de novo."); }
+                }
+                for (int i = 0; i < 80 && !stop; i++)   // 20 s, mas sai antes se trocar de canal
+                {
+                    string now; lock (lk) now = channel;
+                    if (now != ch) break;
+                    Thread.Sleep(250);
+                }
+            }
+        }
+
+        void ChatLoop()
+        {
+            int backoff = 2;
+            while (!stop && !AuthFailed)
+            {
+                try
+                {
+                    using (var w = new ClientWebSocket())
+                    {
+                        ws = w;
+                        if (!w.ConnectAsync(new Uri("wss://irc-ws.chat.twitch.tv:443"), CancellationToken.None).Wait(15000)) throw new Exception("timeout conectando no chat");
+                        Action<string> send = line =>
+                        {
+                            var b = Encoding.UTF8.GetBytes(line + "\r\n");
+                            if (!w.SendAsync(new ArraySegment<byte>(b), WebSocketMessageType.Text, true, CancellationToken.None).Wait(10000)) throw new Exception("timeout enviando ao chat");
+                        };
+                        send("CAP REQ :twitch.tv/membership");
+                        send("PASS oauth:" + token);
+                        send("NICK " + login);
+                        string joined = null;
+                        var buf = new byte[16384];
+                        var sb = new StringBuilder();
+                        Task<WebSocketReceiveResult> pending = null;
+                        var lastMsg = DateTime.Now;
+                        while (!stop && w.State == WebSocketState.Open)
+                        {
+                            string ch; lock (lk) ch = channel;
+                            if (ch != joined)
+                            {
+                                if (joined != null) send("PART #" + joined);
+                                if (ch != null) send("JOIN #" + ch);
+                                joined = ch; ChatJoined = false;
+                            }
+                            if (pending == null) pending = w.ReceiveAsync(new ArraySegment<byte>(buf), CancellationToken.None);
+                            if (!pending.Wait(1000))
+                            {
+                                if ((DateTime.Now - lastMsg).TotalMinutes > 7) throw new Exception("chat sem resposta");
+                                continue;
+                            }
+                            var r = pending.Result; pending = null;
+                            if (r.MessageType == WebSocketMessageType.Close) break;
+                            sb.Append(Encoding.UTF8.GetString(buf, 0, r.Count));
+                            if (!r.EndOfMessage) continue;
+                            lastMsg = DateTime.Now;
+                            foreach (var line in sb.ToString().Split(new[] { "\r\n" }, StringSplitOptions.RemoveEmptyEntries))
+                            {
+                                if (line.StartsWith("PING")) { send("PONG" + line.Substring(4)); continue; }
+                                if (line.Contains("Login authentication failed") || line.Contains("Improperly formatted auth"))
+                                {
+                                    AuthFailed = true; App.Log("Modo leve: a Twitch recusou o login no chat."); return;
+                                }
+                                if (line.Contains(" 001 ")) { backoff = 2; App.Log("Modo leve: conectado no chat da Twitch."); }
+                                if (joined != null && line.StartsWith(":" + login + "!") && line.Contains(" JOIN #" + joined))
+                                {
+                                    ChatJoined = true; App.Log("Modo leve: presente no chat de #" + joined + ".");
+                                }
+                            }
+                            sb.Clear();
+                        }
+                    }
+                }
+                catch (Exception e)
+                {
+                    var msg = e is AggregateException && e.InnerException != null ? e.InnerException.Message : e.Message;
+                    if (!stop) App.Log("Modo leve: chat caiu (" + msg + "). Reconectando em " + backoff + " s.");
+                }
+                ws = null; ChatJoined = false;
+                Sleep(backoff * 1000);
+                backoff = Math.Min(60, backoff * 2);
+            }
+        }
+
+        public void Dispose()
+        {
+            stop = true;
+            var w = ws; if (w != null) { try { w.Abort(); } catch { } }
+        }
+    }
+
     // ───────────────────────── Motor ─────────────────────────
     class Engine
     {
@@ -572,7 +824,21 @@ try {
         public List<Partner> Lives = new List<Partner>();
         public DateTime WatchStart, LastCheck;
         public double VideoT = -1;
-        public bool VideoOk, Paused, NeedLogin, LoggingIn;
+        public bool VideoOk, Paused, NeedLogin, LoggingIn, LightMode, ChatOk;
+
+        // liga/desliga o modo leve (grava no config.json; o motor troca no próximo ciclo)
+        public void SetModoLeve(bool on)
+        {
+            Enqueue(() =>
+            {
+                var c = Config.Load();
+                if (Config.LastLoadFailed) { App.Log("config.json está com erro agora; corrija e tente trocar o modo de novo."); return; }
+                if (c.ModoLeve == on) return;
+                c.ModoLeve = on;
+                c.Save();
+                App.Log(on ? "Modo leve ligado (sem navegador)." : "Modo navegador ligado (resgata bônus de pontos).");
+            });
+        }
         public int Bonus;
         public string Forced;
 
@@ -593,6 +859,7 @@ try {
             stop = true; wake.Set();
             // só mexe no navegador se a thread do motor terminou; senão o job object mata o Chrome quando o app sair
             if (th == null || th.Join(8000)) CloseBrowser();
+            if (light != null) light.Dispose();
         }
 
         void Run()
@@ -622,7 +889,7 @@ try {
                 }
                 // com erro (ex.: internet caiu), tenta de novo mais rápido
                 // logo depois de trocar de live, confere o vídeo em 15 s (o painel sai do "carregando" rápido)
-                bool justSwitched; lock (L) justSwitched = Current != null && VideoT < 0;
+                bool justSwitched; lock (L) justSwitched = Current != null && VideoT < 0 && (DateTime.Now - WatchStart).TotalSeconds < 90;
                 wake.WaitOne(TimeSpan.FromSeconds(errors > 0 || netDown ? 20 : justSwitched ? 15 : cfg.ChecarSeg));
             }
         }
@@ -726,11 +993,120 @@ try {
             return lives[0];
         }
 
+        LightWatcher light;
+        string leveToken, leveLogin, rejectedToken;
+
+        void TickLeve(bool paused, bool needLogin, string forced, Partner cur)
+        {
+            if (br != null) { CloseBrowser(); cur = null; App.Log("Modo leve ligado: navegador invisível fechado."); }
+            if (paused)
+            {
+                if (light != null) { light.Dispose(); light = null; App.Log("Pausado."); }
+                lock (L) Current = null;
+                return;
+            }
+            if (needLogin)
+            {
+                try { var l = Twitch.FetchLive(cfg); lock (L) { Lives = l; LastCheck = DateTime.Now; } } catch { }
+                return;
+            }
+            if (leveToken == null)
+            {
+                // pega o login salvo no perfil (abre o Chrome invisível por um instante e fecha)
+                using (var b = Browser.Launch(true, null, cfg.Navegador))
+                {
+                    var a = b.GetAuth();
+                    if (a == null || a[0] == rejectedToken)
+                    {
+                        lock (L) NeedLogin = true;
+                        App.Log("Não conectado na Twitch. Clique em \"Entrar na Twitch\".");
+                        App.Notify("login", "Conta da Twitch não conectada", "Clique aqui para entrar na sua conta e começar a assistir.");
+                        return;
+                    }
+                    leveToken = a[0]; leveLogin = a[1];
+                    lock (L) Account = a[1];
+                }
+                App.Log("Modo leve (sem navegador). Conta: " + leveLogin + ".");
+            }
+            if (light == null) light = new LightWatcher(leveToken, leveLogin);
+            if (light.AuthFailed)
+            {
+                rejectedToken = leveToken;
+                light.Dispose(); light = null; leveToken = null;
+                lock (L) { NeedLogin = true; Current = null; }
+                App.Log("A Twitch recusou o login no modo leve. Clique em \"Entrar na Twitch\".");
+                App.Notify("login", "Conta da Twitch desconectada", "A sessão expirou ou foi recusada. Clique aqui para entrar de novo.");
+                return;
+            }
+
+            bool recovered;
+            var lives = FetchLivesTracked(out recovered);
+            if (lives == null) return;
+
+            var alvo = Choose(lives, cur == null ? null : cur.Login, forced);
+            if (alvo == null)
+            {
+                light.SetChannel(null);
+                if (cur != null) { App.Log("Nenhum parceiro ao vivo. Aguardando."); lock (L) Current = null; }
+                return;
+            }
+            if (cur == null || alvo.Login != cur.Login)
+            {
+                App.Log("Assistindo (modo leve) " + alvo.Nome + " (" + alvo.Viewers + " viewers) - " + Cut(alvo.Title, 70));
+                light.SetChannel(alvo.Login);
+                lock (L) { Current = alvo; WatchStart = DateTime.Now; VideoT = -1; VideoOk = false; Saldo = ""; }
+                return;
+            }
+            lock (L)
+            {
+                Current.Viewers = alvo.Viewers; Current.Title = alvo.Title; Current.Game = alvo.Game;
+                var secs = light.Seconds;
+                VideoT = secs > 0 ? secs : -1;
+                VideoOk = light.HealthyFor(alvo.Login);
+                Saldo = "";
+                ChatOk = light.ChatJoined;
+            }
+        }
+
+        // busca quem está ao vivo; se a internet cair, avisa (2 min) e marca para tentar de novo em 20 s
+        List<Partner> FetchLivesTracked(out bool recovered)
+        {
+            recovered = false;
+            List<Partner> lives;
+            try { lives = Twitch.FetchLive(cfg); }
+            catch (WebException e)
+            {
+                if (!netDown) { App.Log("Sem conexão com a Twitch (" + e.Message + "). Tentando de novo a cada 20 s..."); netDownSince = DateTime.Now; }
+                netDown = true;
+                if (!netNotified && (DateTime.Now - netDownSince).TotalMinutes >= 2)
+                {
+                    netNotified = true;
+                    App.Notify("info", "LiveStore sem conexão", "Não consigo falar com a Twitch há 2 minutos. Vou continuar tentando sozinho.");
+                }
+                lock (L) LastError = "sem conexão com a Twitch";
+                return null;
+            }
+            recovered = netDown;
+            if (netDown)
+            {
+                netDown = false;
+                App.Log("Conexão com a Twitch restabelecida.");
+                if (netNotified) App.Notify("info", "LiveStore reconectado", "A conexão com a Twitch voltou. Voltando a assistir.");
+                netNotified = false;
+            }
+            lock (L) { Lives = lives; LastCheck = DateTime.Now; }
+            return lives;
+        }
+
         void Tick()
         {
             cfg = Config.Load();
+            lock (L) LightMode = cfg.ModoLeve;
             bool paused, needLogin; string forced; Partner cur;
             lock (L) { paused = Paused; needLogin = NeedLogin; forced = Forced; cur = Current; }
+
+            if (cfg.ModoLeve) { TickLeve(paused, needLogin, forced, cur); return; }
+            if (light != null) { light.Dispose(); light = null; leveToken = null; lock (L) Current = null; App.Log("Modo leve desligado: voltando ao navegador."); }
 
             if (paused) { if (br != null) { CloseBrowser(); App.Log("Pausado. Navegador fechado."); } return; }
             if (!needLogin) EnsureBrowser();
@@ -758,29 +1134,9 @@ try {
                 return;
             }
 
-            List<Partner> lives;
-            try { lives = Twitch.FetchLive(cfg); }
-            catch (WebException e)
-            {
-                if (!netDown) { App.Log("Sem conexão com a Twitch (" + e.Message + "). Tentando de novo a cada 20 s..."); netDownSince = DateTime.Now; }
-                netDown = true;
-                if (!netNotified && (DateTime.Now - netDownSince).TotalMinutes >= 2)
-                {
-                    netNotified = true;
-                    App.Notify("info", "LiveStore sem conexão", "Não consigo falar com a Twitch há 2 minutos. Vou continuar tentando sozinho.");
-                }
-                lock (L) LastError = "sem conexão com a Twitch";
-                return;
-            }
-            bool recovered = netDown;
-            if (netDown)
-            {
-                netDown = false;
-                App.Log("Conexão com a Twitch restabelecida.");
-                if (netNotified) App.Notify("info", "LiveStore reconectado", "A conexão com a Twitch voltou. Voltando a assistir.");
-                netNotified = false;
-            }
-            lock (L) { Lives = lives; LastCheck = DateTime.Now; }
+            bool recovered;
+            var lives = FetchLivesTracked(out recovered);
+            if (lives == null) return;
 
             var alvo = Choose(lives, cur == null ? null : cur.Login, forced);
             if (alvo == null)
@@ -841,7 +1197,7 @@ try {
                         using (var chk = Browser.Launch(true, null, cfg.Navegador))
                         {
                             var already = chk.GetAuth();
-                            if (already != null)
+                            if (already != null && already[0] != rejectedToken) // token recusado pela Twitch não vale
                             {
                                 App.Log("Você já está conectado como " + already[1] + ". Não precisa entrar de novo.");
                                 lock (L) Account = already[1];
@@ -881,7 +1237,7 @@ try {
                     using (var b = Browser.Launch(true, null, cfg.Navegador))
                     {
                         var a = b.GetAuth();
-                        if (a != null) { App.Log("Conectado como " + a[1] + "."); lock (L) Account = a[1]; }
+                        if (a != null && a[0] != rejectedToken) { App.Log("Conectado como " + a[1] + "."); lock (L) Account = a[1]; leveToken = null; }
                         else App.Log("Login não concluído. Tente \"Entrar na Twitch\" de novo.");
                     }
                 }
@@ -910,7 +1266,7 @@ try {
     // ───────────────────────── Atualização (sempre pergunta; só instala .exe assinado pela chave do autor) ─────────────────────────
     static class Updater
     {
-        public const string Version = "1.7";
+        public const string Version = "1.8";
         const string Repo = "ottospike/LiveStore";
         const string Api = "https://api.github.com/repos/" + Repo + "/releases/latest";
         const string Page = "https://github.com/" + Repo + "/releases/latest";
@@ -1155,6 +1511,7 @@ try {
         readonly UiPill status = new UiPill(), pinned = new UiPill();
         readonly UiButton login = new UiButton(), pause = new UiButton(), print = new UiButton(), open = new UiButton();
         readonly CheckBox start = new CheckBox();
+        readonly CheckBox leve = new CheckBox();
         readonly LiveList lives = new LiveList();
         readonly PictureBox preview = new PictureBox();
         readonly RichTextBox log = new RichTextBox();
@@ -1321,7 +1678,7 @@ try {
             lower.Controls.Add(logCard, 1, 0);
             layout.Controls.Add(lower, 0, 4);
 
-            var footer = Grid(new[] { 58f, 16f, 13f, 13f }, 0);
+            var footer = Grid(new[] { 29f, 29f, 16f, 13f, 13f }, 0);
             footer.Padding = new Padding(2, 3, 0, 3);
             start.Dock = DockStyle.Fill;
             start.Margin = Padding.Empty;
@@ -1331,15 +1688,23 @@ try {
             start.Checked = Autostart.Get();
             start.Click += (s, a) => Autostart.Set(start.Checked);
             footer.Controls.Add(start, 0, 0);
+            leve.Dock = DockStyle.Fill;
+            leve.Margin = Padding.Empty;
+            leve.Text = "Modo leve (sem navegador)";
+            leve.FlatStyle = FlatStyle.Flat;
+            leve.FlatAppearance.CheckedBackColor = Ui.PurpleDark;
+            leve.Click += (s, a) => eng.SetModoLeve(leve.Checked);
+            tips.SetToolTip(leve, "Ligado: quase não usa memória nem internet, e as Live Coins contam igual.\nDesligado: usa o navegador invisível e também resgata o bônus de pontos do canal.");
+            footer.Controls.Add(leve, 1, 0);
             var config = Button(new UiButton(), "Config", (s, a) => App.Start(Path.Combine(Environment.SystemDirectory, "notepad.exe"), "\"" + App.ConfigFile + "\""));
             config.Margin = new Padding(0, 0, 8, 0);
             upd = Button(new UiButton(), "Atualizar", (s, a) => Updater.InstallAvailable(this));
             upd.Margin = new Padding(0, 0, 8, 0);
             upd.Visible = false; // só aparece quando existe versão nova
-            footer.Controls.Add(upd, 1, 0);
-            footer.Controls.Add(config, 2, 0);
+            footer.Controls.Add(upd, 2, 0);
+            footer.Controls.Add(config, 3, 0);
             var folder = Button(new UiButton(), "Pasta", (s, a) => App.Start(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"), "\"" + App.Data + "\""));
-            footer.Controls.Add(folder, 3, 0);
+            footer.Controls.Add(folder, 4, 0);
             layout.Controls.Add(footer, 0, 5);
 
             Controls.Add(layout);
@@ -1491,7 +1856,9 @@ try {
             pause.Text = s.Paused ? "Retomar" : "Pausar";
             login.Primary = s.NeedLogin;
             login.Enabled = !s.LoggingIn;
-            open.Enabled = print.Enabled = s.ChannelLogin != null;
+            open.Enabled = s.ChannelLogin != null;
+            print.Enabled = s.ChannelLogin != null && !s.LightMode; // no modo leve não há aba para fotografar
+            if (!leve.Focused && leve.Checked != s.LightMode) leve.Checked = s.LightMode;
 
             if (s.LastCheck != lastListUpdate)
             {
@@ -1533,7 +1900,7 @@ try {
             public List<Partner> Lives;
             public DateTime LastCheck;
             public int Bonus, Viewers;
-            public bool Paused, NeedLogin, LoggingIn;
+            public bool Paused, NeedLogin, LoggingIn, LightMode;
             public Color Tone, Tint, VideoColor, IconColor;
         }
 
@@ -1542,6 +1909,7 @@ try {
         readonly ContextMenuStrip menu = new ContextMenuStrip();
         readonly ToolStripMenuItem miStatus = new ToolStripMenuItem(), miPause = new ToolStripMenuItem("Pausar");
         readonly ToolStripMenuItem miStart = new ToolStripMenuItem("Iniciar com o Windows") { CheckOnClick = true };
+        readonly ToolStripMenuItem miLeve = new ToolStripMenuItem("Modo leve (sem navegador)");
         readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = 1000 };
         readonly Dictionary<Color, Icon> icons = new Dictionary<Color, Icon>();
         readonly Font defaultItemFont;
@@ -1578,9 +1946,11 @@ try {
             menu.Items.Add("Verificar atualização", null, (s, a) => Updater.Check(panel));
             menu.Items.Add(miStart);
             miStart.Click += (s, a) => { Autostart.Set(miStart.Checked); panel.SyncAutostart(); };
+            menu.Items.Add(miLeve);
+            miLeve.Click += (s, a) => { bool on; lock (eng.L) on = !eng.LightMode; eng.SetModoLeve(on); };
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("Sair", null, (s, a) => Quit());
-            menu.Opening += (s, a) => { miStart.Checked = Autostart.Get(); };
+            menu.Opening += (s, a) => { miStart.Checked = Autostart.Get(); lock (eng.L) miLeve.Checked = eng.LightMode; };
 
             panel = new Panel(eng, Ico(Ui.Accent));
             GC.KeepAlive(panel.Handle); // permite BeginInvoke mesmo com o painel ainda escondido
@@ -1672,7 +2042,7 @@ try {
             {
                 s.Account = eng.Account; s.Lives = eng.Lives; s.LastCheck = eng.LastCheck;
                 s.Bonus = eng.Bonus; s.Paused = eng.Paused; s.NeedLogin = eng.NeedLogin; s.LoggingIn = eng.LoggingIn;
-                s.Saldo = eng.Saldo; s.Forced = eng.Forced;
+                s.Saldo = eng.Saldo; s.Forced = eng.Forced; s.LightMode = eng.LightMode;
                 var cur = eng.Current;
                 if (cur != null)
                 {
@@ -1700,7 +2070,14 @@ try {
                 else SetState(s, "Aguardando", "Nenhum parceiro ao vivo em Tibia", Ui.Amber, Ui.AmberDark, Color.Goldenrod);
 
                 s.VideoColor = Ui.Muted;
-                if (cur == null) s.VideoText = "Vídeo: —";
+                if (s.LightMode)
+                {
+                    if (cur == null) s.VideoText = "Modo leve";
+                    else if (eng.VideoT < 0) { s.VideoText = "Modo leve: conectando…"; s.VideoColor = Ui.Amber; }
+                    else if (eng.VideoOk) { s.VideoText = "Modo leve: vídeo ✓ · chat " + (eng.ChatOk ? "✓" : "…"); s.VideoColor = Ui.Green; }
+                    else { s.VideoText = "Modo leve: vídeo sem resposta · tentando de novo"; s.VideoColor = Ui.Amber; }
+                }
+                else if (cur == null) s.VideoText = "Vídeo: —";
                 else if (eng.VideoT < 0) { s.VideoText = "Vídeo: carregando"; s.VideoColor = Ui.Amber; }
                 else if (eng.VideoOk) { s.VideoText = "Vídeo: rodando OK (" + (int)eng.VideoT + " s)"; s.VideoColor = Ui.Green; }
                 else { s.VideoText = "Vídeo: parado · recarga automática"; s.VideoColor = Ui.Amber; }
