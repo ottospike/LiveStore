@@ -116,6 +116,7 @@ namespace LiveStore
 
         public static Config Load()
         {
+            LastLoadFailed = false;
             var c = new Config();
             if (!File.Exists(ConfigPath)) { c.Canais.AddRange(CanaisPadrao); c.Save(); return c; }
             try
@@ -135,6 +136,7 @@ namespace LiveStore
             {
                 // JSON inválido (ex.: salvando no Notepad): mantém a última config boa em vez de zerar favoritos/ignorar
                 App.Log("config.json inválido, usando a última versão válida: " + e.Message);
+                LastLoadFailed = true;
                 if (lastGood != null) return lastGood;
                 c.Canais.AddRange(CanaisPadrao);
             }
@@ -142,6 +144,7 @@ namespace LiveStore
             return c;
         }
         static Config lastGood;
+        public static bool LastLoadFailed;
         static string ConfigPath { get { return App.ConfigFile; } }
         static List<string> Lst(object o, string k)
         {
@@ -578,14 +581,14 @@ namespace LiveStore
                 using (var resp = r.GetResponse())
                 using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8)) return sr.ReadToEnd();
             }
-            catch (WebException e) { Check401(e); throw; }
+            catch (WebException e) { CloseResp(e); throw; }
         }
 
         void Head(string url)
         {
             var r = Req(url, "HEAD");
             try { using (r.GetResponse()) { } }
-            catch (WebException e) { Check401(e); throw; }
+            catch (WebException e) { CloseResp(e); throw; }
         }
 
         object Gql(string query, object vars)
@@ -603,6 +606,12 @@ namespace LiveStore
                 using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8)) return Json.Parse(sr.ReadToEnd());
             }
             catch (WebException e) { Check401(e); throw; }
+        }
+
+        static void CloseResp(WebException e)
+        {
+            var hr = e.Response as HttpWebResponse;
+            if (hr != null) hr.Close();
         }
 
         void Check401(WebException e)
@@ -823,6 +832,7 @@ try {
             Enqueue(() =>
             {
                 var c = Config.Load();
+                if (Config.LastLoadFailed) { App.Log("config.json está com erro agora; corrija e tente trocar o modo de novo."); return; }
                 if (c.ModoLeve == on) return;
                 c.ModoLeve = on;
                 c.Save();
@@ -879,7 +889,7 @@ try {
                 }
                 // com erro (ex.: internet caiu), tenta de novo mais rápido
                 // logo depois de trocar de live, confere o vídeo em 15 s (o painel sai do "carregando" rápido)
-                bool justSwitched; lock (L) justSwitched = Current != null && VideoT < 0;
+                bool justSwitched; lock (L) justSwitched = Current != null && VideoT < 0 && (DateTime.Now - WatchStart).TotalSeconds < 90;
                 wake.WaitOne(TimeSpan.FromSeconds(errors > 0 || netDown ? 20 : justSwitched ? 15 : cfg.ChecarSeg));
             }
         }
@@ -984,7 +994,7 @@ try {
         }
 
         LightWatcher light;
-        string leveToken, leveLogin;
+        string leveToken, leveLogin, rejectedToken;
 
         void TickLeve(bool paused, bool needLogin, string forced, Partner cur)
         {
@@ -1006,7 +1016,7 @@ try {
                 using (var b = Browser.Launch(true, null, cfg.Navegador))
                 {
                     var a = b.GetAuth();
-                    if (a == null)
+                    if (a == null || a[0] == rejectedToken)
                     {
                         lock (L) NeedLogin = true;
                         App.Log("Não conectado na Twitch. Clique em \"Entrar na Twitch\".");
@@ -1021,6 +1031,7 @@ try {
             if (light == null) light = new LightWatcher(leveToken, leveLogin);
             if (light.AuthFailed)
             {
+                rejectedToken = leveToken;
                 light.Dispose(); light = null; leveToken = null;
                 lock (L) { NeedLogin = true; Current = null; }
                 App.Log("A Twitch recusou o login no modo leve. Clique em \"Entrar na Twitch\".");
@@ -1028,13 +1039,15 @@ try {
                 return;
             }
 
-            List<Partner> lives = Twitch.FetchLive(cfg); // sem internet: o Run() registra e tenta de novo em 20 s
-            lock (L) { Lives = lives; LastCheck = DateTime.Now; }
+            bool recovered;
+            var lives = FetchLivesTracked(out recovered);
+            if (lives == null) return;
 
             var alvo = Choose(lives, cur == null ? null : cur.Login, forced);
             if (alvo == null)
             {
-                if (cur != null) { App.Log("Nenhum parceiro ao vivo. Aguardando."); light.SetChannel(null); lock (L) Current = null; }
+                light.SetChannel(null);
+                if (cur != null) { App.Log("Nenhum parceiro ao vivo. Aguardando."); lock (L) Current = null; }
                 return;
             }
             if (cur == null || alvo.Login != cur.Login)
@@ -1055,6 +1068,36 @@ try {
             }
         }
 
+        // busca quem está ao vivo; se a internet cair, avisa (2 min) e marca para tentar de novo em 20 s
+        List<Partner> FetchLivesTracked(out bool recovered)
+        {
+            recovered = false;
+            List<Partner> lives;
+            try { lives = Twitch.FetchLive(cfg); }
+            catch (WebException e)
+            {
+                if (!netDown) { App.Log("Sem conexão com a Twitch (" + e.Message + "). Tentando de novo a cada 20 s..."); netDownSince = DateTime.Now; }
+                netDown = true;
+                if (!netNotified && (DateTime.Now - netDownSince).TotalMinutes >= 2)
+                {
+                    netNotified = true;
+                    App.Notify("info", "LiveStore sem conexão", "Não consigo falar com a Twitch há 2 minutos. Vou continuar tentando sozinho.");
+                }
+                lock (L) LastError = "sem conexão com a Twitch";
+                return null;
+            }
+            recovered = netDown;
+            if (netDown)
+            {
+                netDown = false;
+                App.Log("Conexão com a Twitch restabelecida.");
+                if (netNotified) App.Notify("info", "LiveStore reconectado", "A conexão com a Twitch voltou. Voltando a assistir.");
+                netNotified = false;
+            }
+            lock (L) { Lives = lives; LastCheck = DateTime.Now; }
+            return lives;
+        }
+
         void Tick()
         {
             cfg = Config.Load();
@@ -1063,7 +1106,7 @@ try {
             lock (L) { paused = Paused; needLogin = NeedLogin; forced = Forced; cur = Current; }
 
             if (cfg.ModoLeve) { TickLeve(paused, needLogin, forced, cur); return; }
-            if (light != null) { light.Dispose(); light = null; lock (L) Current = null; App.Log("Modo leve desligado: voltando ao navegador."); }
+            if (light != null) { light.Dispose(); light = null; leveToken = null; lock (L) Current = null; App.Log("Modo leve desligado: voltando ao navegador."); }
 
             if (paused) { if (br != null) { CloseBrowser(); App.Log("Pausado. Navegador fechado."); } return; }
             if (!needLogin) EnsureBrowser();
@@ -1091,29 +1134,9 @@ try {
                 return;
             }
 
-            List<Partner> lives;
-            try { lives = Twitch.FetchLive(cfg); }
-            catch (WebException e)
-            {
-                if (!netDown) { App.Log("Sem conexão com a Twitch (" + e.Message + "). Tentando de novo a cada 20 s..."); netDownSince = DateTime.Now; }
-                netDown = true;
-                if (!netNotified && (DateTime.Now - netDownSince).TotalMinutes >= 2)
-                {
-                    netNotified = true;
-                    App.Notify("info", "LiveStore sem conexão", "Não consigo falar com a Twitch há 2 minutos. Vou continuar tentando sozinho.");
-                }
-                lock (L) LastError = "sem conexão com a Twitch";
-                return;
-            }
-            bool recovered = netDown;
-            if (netDown)
-            {
-                netDown = false;
-                App.Log("Conexão com a Twitch restabelecida.");
-                if (netNotified) App.Notify("info", "LiveStore reconectado", "A conexão com a Twitch voltou. Voltando a assistir.");
-                netNotified = false;
-            }
-            lock (L) { Lives = lives; LastCheck = DateTime.Now; }
+            bool recovered;
+            var lives = FetchLivesTracked(out recovered);
+            if (lives == null) return;
 
             var alvo = Choose(lives, cur == null ? null : cur.Login, forced);
             if (alvo == null)
@@ -1174,7 +1197,7 @@ try {
                         using (var chk = Browser.Launch(true, null, cfg.Navegador))
                         {
                             var already = chk.GetAuth();
-                            if (already != null)
+                            if (already != null && already[0] != rejectedToken) // token recusado pela Twitch não vale
                             {
                                 App.Log("Você já está conectado como " + already[1] + ". Não precisa entrar de novo.");
                                 lock (L) Account = already[1];
@@ -1214,7 +1237,7 @@ try {
                     using (var b = Browser.Launch(true, null, cfg.Navegador))
                     {
                         var a = b.GetAuth();
-                        if (a != null) { App.Log("Conectado como " + a[1] + "."); lock (L) Account = a[1]; }
+                        if (a != null && a[0] != rejectedToken) { App.Log("Conectado como " + a[1] + "."); lock (L) Account = a[1]; leveToken = null; }
                         else App.Log("Login não concluído. Tente \"Entrar na Twitch\" de novo.");
                     }
                 }
