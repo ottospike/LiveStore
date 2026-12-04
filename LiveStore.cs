@@ -993,8 +993,25 @@ try {
             return lives[0];
         }
 
-        LightWatcher light;
+        volatile LightWatcher light;
         string leveToken, leveLogin, rejectedToken;
+
+        // chamado pela interface a cada 1 s: o painel mostra o estado do modo leve na hora,
+        // sem esperar o próximo ciclo do motor
+        public void PollLight()
+        {
+            var lw = light;
+            if (lw == null) return;
+            var secs = lw.Seconds;
+            var chat = lw.ChatJoined;
+            lock (L)
+            {
+                if (!LightMode || Current == null) return;
+                VideoT = secs > 0 ? secs : -1;
+                VideoOk = lw.HealthyFor(Current.Login);
+                ChatOk = chat;
+            }
+        }
 
         void TickLeve(bool paused, bool needLogin, string forced, Partner cur)
         {
@@ -2037,6 +2054,7 @@ try {
 
         Snap Take()
         {
+            eng.PollLight();
             var s = new Snap();
             lock (eng.L)
             {
