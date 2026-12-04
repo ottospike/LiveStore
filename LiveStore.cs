@@ -742,7 +742,7 @@ namespace LiveStore
                             {
                                 if (line.StartsWith("PING")) { send("PONG" + line.Substring(4)); continue; }
                                 // a Twitch avisa antes de manutenção no servidor de chat: reconecta na hora
-                                if (line.EndsWith(" RECONNECT")) { backoff = 1; throw new Exception("a Twitch pediu para reconectar o chat"); }
+                                if (line == ":tmi.twitch.tv RECONNECT" || line.StartsWith(":tmi.twitch.tv RECONNECT ")) { backoff = 1; throw new Exception("a Twitch pediu para reconectar o chat"); }
                                 if (line.Contains("Login authentication failed") || line.Contains("Improperly formatted auth"))
                                 {
                                     AuthFailed = true; App.Log("Modo leve: a Twitch recusou o login no chat."); return;
@@ -1125,7 +1125,7 @@ try {
             lock (L) { paused = Paused; needLogin = NeedLogin; forced = Forced; cur = Current; }
 
             if (cfg.ModoLeve) { TickLeve(paused, needLogin, forced, cur); return; }
-            if (light != null) { light.Dispose(); light = null; leveToken = null; lock (L) Current = null; App.Log("Modo leve desligado: voltando ao navegador."); }
+            if (light != null) { light.Dispose(); light = null; leveToken = null; lock (L) Current = null; cur = null; App.Log("Modo leve desligado: voltando ao navegador."); }
 
             if (paused) { if (br != null) { CloseBrowser(); App.Log("Pausado. Navegador fechado."); } return; }
             if (!needLogin) EnsureBrowser();
@@ -1812,7 +1812,19 @@ try {
                 if (!File.Exists(path)) return null;
                 using (var copy = new MemoryStream(File.ReadAllBytes(path)))
                 using (var decoded = new Bitmap(copy))
-                    return new Bitmap(decoded);
+                {
+                    // reduz uma vez (máx. 128 px) para não reamostrar um arquivo enorme a cada pintura
+                    double k = Math.Min(1.0, 128.0 / Math.Max(decoded.Width, decoded.Height));
+                    int w = Math.Max(1, (int)Math.Round(decoded.Width * k)), h = Math.Max(1, (int)Math.Round(decoded.Height * k));
+                    var small = new Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+                    using (var g = Graphics.FromImage(small))
+                    {
+                        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                        g.DrawImage(decoded, 0, 0, w, h);
+                    }
+                    return small;
+                }
             }
             catch { return null; }
         }
@@ -1834,7 +1846,7 @@ try {
 
         public void UpdateView(TrayApp.Snap s)
         {
-            account.Text = s.NeedLogin ? "não conectada" : (s.Account ?? "não conectada");
+            account.Text = s.NeedLogin ? "não conectada" : (s.Account ?? "verificando…");
             status.Text = s.State;
             status.SetTone(s.Tone, s.Tint);
             if (tips.GetToolTip(status) != s.StatusText) tips.SetToolTip(status, s.StatusText);
@@ -2105,7 +2117,7 @@ try {
                 s.Paused = eng.Paused; s.NeedLogin = eng.NeedLogin; s.LoggingIn = eng.LoggingIn;
                 s.Forced = eng.Forced; s.LightMode = eng.LightMode;
                 var cur = eng.Current;
-                if (!s.Paused && !s.NeedLogin && cur != null && eng.VideoOk)
+                if (!s.Paused && !s.NeedLogin && !s.LoggingIn && eng.LastError == null && cur != null && eng.VideoOk)
                     sessionSeconds += elapsedSeconds;
                 s.SessionCoins = (int)(sessionSeconds / 300) * 10;
                 if (cur != null)
@@ -2159,7 +2171,8 @@ try {
         {
             string line;
             while (App.UiLog.TryDequeue(out line)) panel.AppendLog(line);
-            double elapsedSeconds = sessionClock.Elapsed.TotalSeconds;
+            // no máximo 3 s por tick: depois de suspender/hibernar o PC o delta seria de horas
+            double elapsedSeconds = Math.Min(sessionClock.Elapsed.TotalSeconds, 3);
             sessionClock.Restart();
             var s = Take(elapsedSeconds);
             string text = Shorten("LiveStore: " + s.StatusText, 63);

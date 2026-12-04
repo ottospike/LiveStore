@@ -7,7 +7,8 @@ App de bandeja para Windows que deixa sua conta da Twitch assistindo, em segundo
 - **Modo navegador (opcional):** usa o **Chrome ou Edge que você já tem**, invisível, mudo e em 160p (~480 MB). É o único que também resgata o bônus de pontos do canal.
 - Escolhe sozinho uma live de Tibia/RubinOT com mais viewers e troca quando ela acaba.
 - Ícone roxo na bandeja, com uma bolinha de status: verde = assistindo, amarela = aguardando, vermelha = sem login ou erro, cinza = pausado.
-- Painel com a lista de quem está ao vivo, um canal fixo opcional e "Print da aba", que mostra o que o navegador invisível está exibindo.
+- Painel mínimo: o canal atual, a **estimativa de Live Coins da sessão** e a lista de quem está ao vivo (duplo clique fixa um canal). O resto (pausar, modo, iniciar com o Windows, configuração, registro e print da aba no modo navegador) fica no menu do ícone da bandeja.
+- Visual com a paleta do RubinOT. Se você colocar uma imagem em `%LOCALAPPDATA%\LiveStore\logo.png`, ela aparece no painel e no ícone da janela, só no seu PC.
 - Notificações do Windows quando a conta desconecta, quando a internet cai e quando há atualização.
 - Opção de iniciar com o Windows.
 - Só roda uma cópia do app e só assiste uma live por vez.
