@@ -741,6 +741,8 @@ namespace LiveStore
                             foreach (var line in sb.ToString().Split(new[] { "\r\n" }, StringSplitOptions.RemoveEmptyEntries))
                             {
                                 if (line.StartsWith("PING")) { send("PONG" + line.Substring(4)); continue; }
+                                // a Twitch avisa antes de manutenção no servidor de chat: reconecta na hora
+                                if (line.EndsWith(" RECONNECT")) { backoff = 1; throw new Exception("a Twitch pediu para reconectar o chat"); }
                                 if (line.Contains("Login authentication failed") || line.Contains("Improperly formatted auth"))
                                 {
                                     AuthFailed = true; App.Log("Modo leve: a Twitch recusou o login no chat."); return;
@@ -1521,46 +1523,24 @@ try {
     // ───────────────────────── Painel ─────────────────────────
     class Panel : Form
     {
+        static readonly CultureInfo DisplayCulture = CultureInfo.GetCultureInfo("pt-BR");
+
         readonly Engine eng;
-        readonly TableLayoutPanel layout = new TableLayoutPanel();
         readonly Label account = Ui.Label("", Ui.Muted), channel = Ui.Label("", Ui.Text), details = Ui.Label("", Ui.Muted);
-        readonly Label video = Ui.Label("", Ui.Muted), bonus = Ui.Label("", Ui.Text), points = Ui.Label("", Ui.Text), checkedAt = Ui.Label("", Ui.Text);
+        readonly Label coins = Ui.Label("", Ui.Lavender), video = Ui.Label("", Ui.Muted);
         readonly UiPill status = new UiPill(), pinned = new UiPill();
-        readonly UiButton login = new UiButton(), pause = new UiButton(), print = new UiButton(), open = new UiButton();
-        readonly CheckBox start = new CheckBox();
-        readonly CheckBox leve = new CheckBox();
+        readonly UiButton login = new UiButton(), update = new UiButton();
+        readonly FlowLayoutPanel actions = new FlowLayoutPanel();
         readonly LiveList lives = new LiveList();
-        readonly PictureBox preview = new PictureBox();
-        readonly RichTextBox log = new RichTextBox();
         readonly ToolTip tips = new ToolTip();
         readonly List<Font> fonts = new List<Font>();
-        readonly object screenshotLock = new object();
-        Image pendingImage;
-        bool closing;
         DateTime lastListUpdate;
+        bool showLogin, showUpdate;
 
         [DllImport("dwmapi.dll")]
         static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
 
         public event EventHandler HiddenToTray;
-
-        UiButton upd;
-        int logLines;
-
-        public void SyncAutostart() { start.Checked = Autostart.Get(); }
-
-        protected override void OnVisibleChanged(EventArgs e)
-        {
-            base.OnVisibleChanged(e);
-            if (Visible) start.Checked = Autostart.Get();
-        }
-
-        public void ShowUpdate(string tag)
-        {
-            upd.Text = "Atualizar p/ " + tag;
-            upd.Primary = true;
-            upd.Visible = true;
-        }
 
         public Panel(Engine engine, Icon icon)
         {
@@ -1568,81 +1548,76 @@ try {
             Text = "LiveStore v" + Updater.Version + " — RubinOT Live Coins";
             AutoScaleDimensions = new SizeF(96f, 96f);
             AutoScaleMode = AutoScaleMode.Dpi;
-            ClientSize = new Size(810, 690);
+            ClientSize = new Size(544, 460);
             StartPosition = FormStartPosition.CenterScreen;
             BackColor = Ui.Background;
             ForeColor = Ui.Text;
-            Font = OwnFont("Segoe UI", 9f, FontStyle.Regular);
+            Font = OwnFont(9f, FontStyle.Regular);
             Icon = icon;
             DoubleBuffered = true;
 
-            layout.Dock = DockStyle.Fill;
-            layout.Padding = new Padding(16, 8, 16, 8);
-            layout.ColumnCount = 1;
-            layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            layout.RowCount = 6;
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 60));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 113));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 43));
-            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 86));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
+            var layout = Grid(new[] { 100f }, 58, -1, -1, 0);
+            layout.Padding = new Padding(14, 10, 14, 12);
 
-            var header = Grid(new[] { 73f, 27f }, 32, 22);
+            var header = Grid(new[] { 66f, 34f }, 32, 20);
             header.Padding = new Padding(2, 0, 2, 0);
             header.Controls.Add(Heading("LiveStore", 19f), 0, 0);
             header.Controls.Add(account, 0, 1);
-            status.Margin = new Padding(0, 7, 0, 7);
-            status.Font = OwnFont("Segoe UI", 10f, FontStyle.Bold);
+            status.Margin = new Padding(0, 8, 0, 8);
+            status.Font = OwnFont(10f, FontStyle.Bold);
             header.Controls.Add(status, 1, 0);
             header.SetRowSpan(status, 2);
             layout.Controls.Add(header, 0, 0);
 
-            var now = Card(new[] { 73f, 27f }, 20, 30, 20, 19);
-            channel.Font = OwnFont("Segoe UI", 18f, FontStyle.Bold);
+            var now = Card(new[] { 100f }, 20, 32, 21, 23, 20, -1);
+            now.AutoSize = true;
+            now.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            channel.Font = OwnFont(18f, FontStyle.Bold);
+            coins.Font = OwnFont(10f, FontStyle.Bold);
+            video.Font = OwnFont(8.5f, FontStyle.Regular);
             now.Controls.Add(Heading("Agora"), 0, 0);
             now.Controls.Add(channel, 0, 1);
-            pinned.Font = OwnFont("Segoe UI", 9f, FontStyle.Bold);
-            pinned.SetTone(Ui.Lavender, Ui.PurpleDark);
-            pinned.Margin = new Padding(8, 3, 0, 3);
-            now.Controls.Add(pinned, 1, 1);
             now.Controls.Add(details, 0, 2);
-            now.SetColumnSpan(details, 2);
-            var metrics = Grid(new[] { 36f, 16f, 22f, 26f }, 0);
-            metrics.Controls.Add(video, 0, 0);
-            metrics.Controls.Add(bonus, 1, 0);
-            metrics.Controls.Add(points, 2, 0);
-            metrics.Controls.Add(checkedAt, 3, 0);
-            now.Controls.Add(metrics, 0, 3);
-            now.SetColumnSpan(metrics, 2);
+            now.Controls.Add(coins, 0, 3);
+            now.Controls.Add(video, 0, 4);
+            tips.SetToolTip(coins, "Estimativa: 10 Live Coins a cada 5 min assistidos. Só conta com o personagem online no jogo e a conta da Twitch vinculada ao RubinOT.");
+
+            pinned.Font = OwnFont(9f, FontStyle.Bold);
+            pinned.SetTone(Ui.Lavender, Ui.PurpleDark);
+            pinned.Margin = new Padding(0, 4, 0, 0);
+            pinned.MinimumSize = new Size(0, 26);
+            pinned.Cursor = Cursors.Hand;
+            pinned.Visible = false;
+            pinned.Click += (s, a) => TrayApp.ReturnToAutomatic(eng);
+            now.Controls.Add(pinned, 0, 5);
             layout.Controls.Add(now, 0, 1);
 
-            var actions = Grid(new[] { 20f, 20f, 20f, 20f, 20f }, 0);
-            actions.ColumnCount = 9;
-            for (int column = 1; column < actions.ColumnCount; column += 2)
-                actions.ColumnStyles.Insert(column, new ColumnStyle(SizeType.Absolute, 8));
-            actions.Margin = new Padding(0, 0, 0, 9);
-            actions.Controls.Add(Button(login, "Entrar na Twitch", (s, a) => eng.RequestLogin()), 0, 0);
-            actions.Controls.Add(Button(pause, "Pausar", (s, a) => { lock (eng.L) eng.Paused = !eng.Paused; eng.WakeNow(); }), 2, 0);
-            actions.Controls.Add(Button(new UiButton(), "Verificar agora", (s, a) => eng.WakeNow()), 4, 0);
-            actions.Controls.Add(Button(print, "Print da aba", (s, a) => TakePrint()), 6, 0);
-            actions.Controls.Add(Button(open, "Abrir no navegador", (s, a) =>
-            {
-                string l = null; lock (eng.L) if (eng.Current != null) l = eng.Current.Login;
-                if (l != null) App.Start("https://www.twitch.tv/" + l);
-            }), 8, 0);
+            actions.Dock = DockStyle.Fill;
+            actions.AutoSize = true;
+            actions.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            actions.WrapContents = false;
+            actions.Margin = new Padding(0, 0, 0, 8);
+            login.Text = "Entrar na Twitch";
+            login.Primary = true;
+            login.Dock = DockStyle.None;
+            login.Size = new Size(160, 34);
+            login.Margin = new Padding(0, 0, 8, 0);
+            login.Click += (s, a) => eng.RequestLogin();
+            update.Primary = true;
+            update.Dock = DockStyle.None;
+            update.Size = new Size(160, 34);
+            update.Click += (s, a) => Updater.InstallAvailable(this);
+            actions.Controls.Add(login);
+            actions.Controls.Add(update);
+            UpdateActions();
             layout.Controls.Add(actions, 0, 2);
 
-            var liveCard = Card(new[] { 20f, 53f, 27f }, 30, 24, 0);
+            var liveCard = Card(new[] { 47f, 53f }, 26, 24, 0);
+            liveCard.Margin = Padding.Empty;
             liveCard.Controls.Add(Heading("Ao vivo agora"), 0, 0);
-            var auto = Button(new UiButton(), "Voltar ao automático", (s, a) =>
-            {
-                lock (eng.L) eng.Forced = null;
-                App.Log("Modo automático.");
-                eng.WakeNow();
-            });
-            liveCard.Controls.Add(auto, 2, 0);
-            var hint = Ui.Label("Clique duas vezes em um canal para fixá-lo.", Ui.Muted);
+            var hint = Ui.Label("duplo clique fixa um canal", Ui.Muted);
+            hint.Font = OwnFont(8.5f, FontStyle.Regular);
+            hint.TextAlign = ContentAlignment.MiddleRight;
             liveCard.Controls.Add(hint, 1, 0);
             lives.AccessibleName = "Parceiros ao vivo";
             lives.DoubleClick += (s, a) =>
@@ -1655,82 +1630,31 @@ try {
             };
             var liveHeader = lives.CreateHeader();
             liveCard.Controls.Add(liveHeader, 0, 1);
-            liveCard.SetColumnSpan(liveHeader, 3);
+            liveCard.SetColumnSpan(liveHeader, 2);
             liveCard.Controls.Add(lives, 0, 2);
-            liveCard.SetColumnSpan(lives, 3);
+            liveCard.SetColumnSpan(lives, 2);
             layout.Controls.Add(liveCard, 0, 3);
 
-            var lower = Grid(new[] { 43f, 57f }, 0);
-            var screenshotCard = Card(new[] { 100f }, 24, 0);
-            screenshotCard.Margin = new Padding(0, 0, 5, 8);
-            screenshotCard.Controls.Add(Heading("Print da aba"), 0, 0);
-            preview.Dock = DockStyle.Fill;
-            preview.Margin = Padding.Empty;
-            preview.SizeMode = PictureBoxSizeMode.Zoom;
-            preview.BackColor = Ui.Inset;
-            preview.AccessibleName = "Prévia do print da aba";
-            preview.Paint += (s, a) =>
-            {
-                if (preview.Image == null)
-                    TextRenderer.DrawText(a.Graphics, "Nenhum print capturado", Font, preview.ClientRectangle,
-                        Ui.Muted, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
-            };
-            screenshotCard.Controls.Add(preview, 0, 1);
-            lower.Controls.Add(screenshotCard, 0, 0);
-
-            var logCard = Card(new[] { 100f }, 24, 0);
-            logCard.Margin = new Padding(5, 0, 0, 8);
-            logCard.Controls.Add(Heading("Registro de atividade"), 0, 0);
-            log.Dock = DockStyle.Fill;
-            log.Margin = Padding.Empty;
-            log.ReadOnly = true;
-            log.DetectUrls = false;
-            log.ScrollBars = RichTextBoxScrollBars.None;
-            log.BorderStyle = BorderStyle.None;
-            log.BackColor = Ui.Inset;
-            log.ForeColor = Ui.Muted;
-            log.Font = OwnFont("Consolas", 8.5f, FontStyle.Regular);
-            log.AccessibleName = "Registro de atividade";
-            logCard.Controls.Add(log, 0, 1);
-            lower.Controls.Add(logCard, 1, 0);
-            layout.Controls.Add(lower, 0, 4);
-
-            var footer = Grid(new[] { 29f, 29f, 16f, 13f, 13f }, 0);
-            footer.Padding = new Padding(2, 3, 0, 3);
-            start.Dock = DockStyle.Fill;
-            start.Margin = Padding.Empty;
-            start.Text = "Iniciar com o Windows";
-            start.FlatStyle = FlatStyle.Flat;
-            start.FlatAppearance.CheckedBackColor = Ui.PurpleDark;
-            start.Checked = Autostart.Get();
-            start.Click += (s, a) => Autostart.Set(start.Checked);
-            footer.Controls.Add(start, 0, 0);
-            leve.Dock = DockStyle.Fill;
-            leve.Margin = Padding.Empty;
-            leve.Text = "Modo leve (sem navegador)";
-            leve.FlatStyle = FlatStyle.Flat;
-            leve.FlatAppearance.CheckedBackColor = Ui.PurpleDark;
-            leve.Click += (s, a) => eng.SetModoLeve(leve.Checked);
-            tips.SetToolTip(leve, "Ligado: quase não usa memória nem internet, e as Live Coins contam igual.\nDesligado: usa o navegador invisível e também resgata o bônus de pontos do canal.");
-            footer.Controls.Add(leve, 1, 0);
-            var config = Button(new UiButton(), "Config", (s, a) => App.Start(Path.Combine(Environment.SystemDirectory, "notepad.exe"), "\"" + App.ConfigFile + "\""));
-            config.Margin = new Padding(0, 0, 8, 0);
-            upd = Button(new UiButton(), "Atualizar", (s, a) => Updater.InstallAvailable(this));
-            upd.Margin = new Padding(0, 0, 8, 0);
-            upd.Visible = false; // só aparece quando existe versão nova
-            footer.Controls.Add(upd, 2, 0);
-            footer.Controls.Add(config, 3, 0);
-            var folder = Button(new UiButton(), "Pasta", (s, a) => App.Start(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"), "\"" + App.Data + "\""));
-            footer.Controls.Add(folder, 4, 0);
-            layout.Controls.Add(footer, 0, 5);
-
             Controls.Add(layout);
-            foreach (var line in File.Exists(App.LogFile) ? File.ReadAllLines(App.LogFile).Reverse().Take(60).Reverse() : new string[0])
-            {
-                log.AppendText(line + Environment.NewLine);
-                logLines++;
-            }
         }
+
+        public void ShowUpdate(string tag)
+        {
+            update.Text = "Atualizar p/ v" + tag.TrimStart('v', 'V');
+            showUpdate = true;
+            UpdateActions();
+        }
+
+        void UpdateActions()
+        {
+            login.Visible = showLogin;
+            update.Visible = showUpdate;
+            actions.Visible = showLogin || showUpdate;
+        }
+
+        public void SyncAutostart() { }
+        public void AppendLog(string line) { }
+        public void UpdatePreview() { }
 
         protected override void OnHandleCreated(EventArgs e)
         {
@@ -1749,16 +1673,16 @@ try {
         {
             base.OnLoad(e);
             SizeF dpi = CurrentAutoScaleDimensions;
-            int width = (int)Math.Ceiling(790 * dpi.Width / 96f);
-            int height = (int)Math.Ceiling(585 * dpi.Height / 96f);
-            MinimumSize = SizeFromClientSize(new Size(width, height));
+            int width = (int)Math.Ceiling(440 * dpi.Width / 96f);
+            int height = (int)Math.Ceiling(375 * dpi.Height / 96f);
             var area = Screen.FromControl(this).WorkingArea;
+            var minimum = SizeFromClientSize(new Size(width, height));
+            MinimumSize = new Size(Math.Min(minimum.Width, area.Width), Math.Min(minimum.Height, area.Height));
             if (Width > area.Width || Height > area.Height)
             {
                 Size = new Size(Math.Min(Width, area.Width), Math.Min(Height, area.Height));
                 Location = new Point(area.Left + (area.Width - Width) / 2, area.Top + (area.Height - Height) / 2);
             }
-            log.ScrollToCaret();
         }
 
         protected override void OnResize(EventArgs e)
@@ -1788,7 +1712,11 @@ try {
             var table = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty, ColumnCount = columns.Length, RowCount = rows.Length };
             foreach (float size in columns) table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, size));
             foreach (int size in rows)
-                table.RowStyles.Add(size == 0 ? new RowStyle(SizeType.Percent, 100) : new RowStyle(SizeType.Absolute, size));
+            {
+                if (size < 0) table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+                else if (size == 0) table.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+                else table.RowStyles.Add(new RowStyle(SizeType.Absolute, size));
+            }
             return table;
         }
 
@@ -1801,9 +1729,9 @@ try {
             return table;
         }
 
-        Font OwnFont(string family, float size, FontStyle style)
+        Font OwnFont(float size, FontStyle style)
         {
-            var font = new Font(family, size, style);
+            var font = new Font("Segoe UI", size, style);
             fonts.Add(font);
             return font;
         }
@@ -1811,71 +1739,31 @@ try {
         Label Heading(string text, float size = 10f)
         {
             var label = Ui.Label(text, Ui.Text);
-            label.Font = OwnFont("Segoe UI", size, FontStyle.Bold);
+            label.Font = OwnFont(size, FontStyle.Bold);
             return label;
-        }
-
-        static UiButton Button(UiButton button, string text, EventHandler click)
-        {
-            button.Text = text;
-            button.Click += click;
-            return button;
-        }
-
-        void TakePrint()
-        {
-            print.Enabled = false;
-            eng.RequestScreenshot(image =>
-            {
-                if (image == null) { App.Log("Sem aba aberta para tirar print."); return; }
-                lock (screenshotLock)
-                {
-                    if (closing) { image.Dispose(); return; }
-                    if (pendingImage != null) pendingImage.Dispose();
-                    pendingImage = image;
-                }
-            });
-        }
-
-        public void UpdatePreview()
-        {
-            Image image;
-            lock (screenshotLock) { image = pendingImage; pendingImage = null; }
-            if (image == null) return;
-            var old = preview.Image;
-            preview.Image = image;
-            if (old != null) old.Dispose();
-        }
-
-        public void AppendLog(string line)
-        {
-            // contador próprio: GetLineFromCharIndex conta linhas quebradas na tela, não linhas do log
-            if (++logLines > 400) { log.Lines = log.Lines.Skip(200).ToArray(); logLines = log.Lines.Length; }
-            log.AppendText(line + Environment.NewLine);
-            log.ScrollToCaret();
         }
 
         public void UpdateView(TrayApp.Snap s)
         {
-            account.Text = "Conta Twitch: " + (s.NeedLogin ? "não conectada" : (s.Account ?? "verificando…"));
+            account.Text = s.NeedLogin ? "não conectada" : (s.Account ?? "não conectada");
             status.Text = s.State;
             status.SetTone(s.Tone, s.Tint);
             if (tips.GetToolTip(status) != s.StatusText) tips.SetToolTip(status, s.StatusText);
             channel.Text = s.Channel ?? "Nenhum canal em exibição";
-            details.Text = s.Channel == null ? "" : s.Game + "  ·  " + s.Viewers + " espectadores  ·  " + s.WatchTime;
-            pinned.Text = s.Forced == null ? "" : "FIXADO · " + s.Forced;
-            pinned.Visible = s.Forced != null;
+            details.Text = s.Channel == null ? "" :
+                "há " + s.WatchTime + " · " + s.Viewers.ToString("N0", DisplayCulture) + " espectadores";
+            coins.Text = "≈ +" + s.SessionCoins.ToString("N0", DisplayCulture) + " Live Coins nesta sessão";
             video.Text = s.VideoText;
-            video.ForeColor = s.VideoColor;
-            bonus.Text = "Bônus: " + s.Bonus;
-            points.Text = "Pontos: " + (string.IsNullOrEmpty(s.Saldo) ? "—" : s.Saldo);
-            checkedAt.Text = "Última checagem: " + (s.LastCheck == DateTime.MinValue ? "—" : s.LastCheck.ToString("HH:mm:ss"));
-            pause.Text = s.Paused ? "Retomar" : "Pausar";
-            login.Primary = s.NeedLogin;
-            login.Enabled = !s.LoggingIn;
-            open.Enabled = s.ChannelLogin != null;
-            print.Enabled = s.ChannelLogin != null && !s.LightMode; // no modo leve não há aba para fotografar
-            if (!leve.Focused && leve.Checked != s.LightMode) leve.Checked = s.LightMode;
+            pinned.Text = s.Forced == null ? "" : "FIXADO · " + s.Forced + " — clique para voltar ao automático";
+            pinned.Visible = s.Forced != null;
+            if (tips.GetToolTip(pinned) != pinned.Text) tips.SetToolTip(pinned, pinned.Text);
+
+            bool needsLogin = s.NeedLogin && !s.LoggingIn;
+            if (showLogin != needsLogin)
+            {
+                showLogin = needsLogin;
+                UpdateActions();
+            }
 
             if (s.LastCheck != lastListUpdate)
             {
@@ -1887,18 +1775,7 @@ try {
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing && !closing)
-            {
-                lock (screenshotLock)
-                {
-                    closing = true;
-                    if (pendingImage != null) { pendingImage.Dispose(); pendingImage = null; }
-                }
-                var image = preview.Image;
-                preview.Image = null;
-                if (image != null) image.Dispose();
-                tips.Dispose();
-            }
+            if (disposing) tips.Dispose();
             base.Dispose(disposing);
             if (disposing)
             {
@@ -1913,12 +1790,17 @@ try {
     {
         public class Snap
         {
-            public string Account, State, StatusText, ChannelLogin, Channel, Game, WatchTime, VideoText, Saldo, Forced;
+            public string Account, State, StatusText, ChannelLogin, Channel, WatchTime, VideoText, Forced;
             public List<Partner> Lives;
             public DateTime LastCheck;
-            public int Bonus, Viewers;
+            public int Viewers, SessionCoins;
             public bool Paused, NeedLogin, LoggingIn, LightMode;
-            public Color Tone, Tint, VideoColor, IconColor;
+            public Color Tone, Tint, IconColor;
+
+            public bool Watching
+            {
+                get { return ChannelLogin != null && !Paused && !NeedLogin && !LoggingIn; }
+            }
         }
 
         readonly Engine eng = new Engine();
@@ -1926,8 +1808,14 @@ try {
         readonly ContextMenuStrip menu = new ContextMenuStrip();
         readonly ToolStripMenuItem miStatus = new ToolStripMenuItem(), miPause = new ToolStripMenuItem("Pausar");
         readonly ToolStripMenuItem miStart = new ToolStripMenuItem("Iniciar com o Windows") { CheckOnClick = true };
-        readonly ToolStripMenuItem miLeve = new ToolStripMenuItem("Modo leve (sem navegador)");
+        readonly ToolStripMenuItem miLeve = new ToolStripMenuItem("Modo leve (sem navegador)") { CheckOnClick = true };
+        readonly ToolStripMenuItem miLogin = new ToolStripMenuItem("Entrar na Twitch");
+        readonly ToolStripMenuItem miAuto = new ToolStripMenuItem("Voltar ao automático");
+        readonly ToolStripMenuItem miOpen = new ToolStripMenuItem("Abrir a live no navegador");
+        readonly ToolStripMenuItem miPrint = new ToolStripMenuItem("Ver print da aba");
         readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = 1000 };
+        readonly Stopwatch sessionClock = new Stopwatch();
+        double sessionSeconds;
         readonly Dictionary<Color, Icon> icons = new Dictionary<Color, Icon>();
         readonly Font defaultItemFont;
         readonly Panel panel;
@@ -1941,7 +1829,7 @@ try {
         {
             if (firstRun)
             {
-                var r = MessageBox.Show("Quer que o LiveStore inicie junto com o Windows?\n\nVocê pode mudar isso depois no painel.",
+                var r = MessageBox.Show("Quer que o LiveStore inicie junto com o Windows?\n\nVocê pode mudar isso depois no menu da bandeja.",
                     "LiveStore", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
                 Autostart.Set(r == DialogResult.Yes);
                 App.Log("Iniciar com o Windows: " + (r == DialogResult.Yes ? "ativado" : "desativado") + ".");
@@ -1952,22 +1840,44 @@ try {
             menu.ForeColor = Ui.Text;
             miStatus.Enabled = false;
             menu.Items.Add(miStatus);
-            menu.Items.Add(new ToolStripSeparator());
             var show = menu.Items.Add("Abrir painel", null, (s, a) => ShowPanel());
             defaultItemFont = new Font(menu.Font, FontStyle.Bold);
             show.Font = defaultItemFont;
-            menu.Items.Add("Entrar na Twitch", null, (s, a) => eng.RequestLogin());
+            menu.Opened += (s, a) => show.Select();
+
+            menu.Items.Add(miLogin);
+            miLogin.Click += (s, a) => eng.RequestLogin();
             menu.Items.Add(miPause);
             miPause.Click += (s, a) => { lock (eng.L) eng.Paused = !eng.Paused; eng.WakeNow(); };
-            menu.Items.Add("Verificar agora", null, (s, a) => eng.WakeNow());
-            menu.Items.Add("Verificar atualização", null, (s, a) => Updater.Check(panel));
-            menu.Items.Add(miStart);
-            miStart.Click += (s, a) => { Autostart.Set(miStart.Checked); panel.SyncAutostart(); };
+            menu.Items.Add(miAuto);
+            miAuto.Click += (s, a) => ReturnToAutomatic(eng);
+            menu.Items.Add(miOpen);
+            miOpen.Click += (s, a) =>
+            {
+                var snap = Take();
+                if (snap.Watching) App.Start("https://www.twitch.tv/" + snap.ChannelLogin);
+            };
+
+            menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(miLeve);
+            miLeve.ToolTipText = "Ligado: quase não usa memória nem internet, e as Live Coins contam igual. Desligado: usa o navegador invisível e também resgata o bônus de pontos do canal.";
             miLeve.Click += (s, a) => { bool on; lock (eng.L) on = !eng.LightMode; eng.SetModoLeve(on); };
+            menu.Items.Add(miStart);
+            miStart.Click += (s, a) => Autostart.Set(miStart.Checked);
+            menu.Items.Add("Verificar atualização", null, (s, a) => Updater.Check(panel));
+
+            menu.Items.Add(new ToolStripSeparator());
+            string notepad = Path.Combine(Environment.SystemDirectory, "notepad.exe");
+            menu.Items.Add("Abrir configuração", null, (s, a) => App.Start(notepad, "\"" + App.ConfigFile + "\""));
+            menu.Items.Add("Abrir registro", null, (s, a) => App.Start(notepad, "\"" + App.LogFile + "\""));
+            menu.Items.Add(miPrint);
+            miPrint.Click += (s, a) => OpenScreenshot();
+            menu.Items.Add("Abrir pasta", null, (s, a) => App.Start(
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"), "\"" + App.Data + "\""));
+
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("Sair", null, (s, a) => Quit());
-            menu.Opening += (s, a) => { miStart.Checked = Autostart.Get(); lock (eng.L) miLeve.Checked = eng.LightMode; };
+            menu.Opening += (s, a) => UpdateMenu();
 
             panel = new Panel(eng, Ico(Ui.Accent));
             GC.KeepAlive(panel.Handle); // permite BeginInvoke mesmo com o painel ainda escondido
@@ -2008,6 +1918,48 @@ try {
             timer.Tick += (s, a) => Update();
             timer.Start();
             if (!startHidden) ShowPanel();
+        }
+
+        void UpdateMenu()
+        {
+            var snap = Take();
+            miStatus.Text = Shorten(snap.StatusText, 60);
+            miPause.Text = snap.Paused ? "Retomar" : "Pausar";
+            miLogin.Enabled = !snap.LoggingIn;
+            miAuto.Enabled = snap.Forced != null;
+            miOpen.Enabled = snap.Watching;
+            miPrint.Enabled = snap.Watching && !snap.LightMode;
+            miLeve.Checked = snap.LightMode;
+            miStart.Checked = Autostart.Get();
+        }
+
+        internal static void ReturnToAutomatic(Engine engine)
+        {
+            lock (engine.L) engine.Forced = null;
+            App.Log("Modo automático.");
+            engine.WakeNow();
+        }
+
+        void OpenScreenshot()
+        {
+            var snap = Take();
+            if (!snap.Watching || snap.LightMode) return;
+            eng.RequestScreenshot(image =>
+            {
+                if (image == null)
+                {
+                    App.Log("Sem aba aberta para tirar print.");
+                    return;
+                }
+
+                string path;
+                using (image)
+                {
+                    path = Path.Combine(Path.GetTempPath(), "livestore_print.jpg");
+                    image.Save(path, System.Drawing.Imaging.ImageFormat.Jpeg);
+                }
+                App.Start(path);
+            });
         }
 
         [DllImport("user32.dll")]
@@ -2052,22 +2004,24 @@ try {
             ExitThread();
         }
 
-        Snap Take()
+        Snap Take(double elapsedSeconds = 0)
         {
             eng.PollLight();
             var s = new Snap();
             lock (eng.L)
             {
                 s.Account = eng.Account; s.Lives = eng.Lives; s.LastCheck = eng.LastCheck;
-                s.Bonus = eng.Bonus; s.Paused = eng.Paused; s.NeedLogin = eng.NeedLogin; s.LoggingIn = eng.LoggingIn;
-                s.Saldo = eng.Saldo; s.Forced = eng.Forced; s.LightMode = eng.LightMode;
+                s.Paused = eng.Paused; s.NeedLogin = eng.NeedLogin; s.LoggingIn = eng.LoggingIn;
+                s.Forced = eng.Forced; s.LightMode = eng.LightMode;
                 var cur = eng.Current;
+                if (!s.Paused && !s.NeedLogin && cur != null && eng.VideoOk)
+                    sessionSeconds += elapsedSeconds;
+                s.SessionCoins = (int)(sessionSeconds / 300) * 10;
                 if (cur != null)
                 {
                     var elapsed = DateTime.Now - eng.WatchStart;
                     s.ChannelLogin = cur.Login;
                     s.Channel = cur.Nome ?? cur.Login;
-                    s.Game = string.IsNullOrEmpty(cur.Game) ? "Categoria indisponível" : cur.Game;
                     s.Viewers = cur.Viewers;
                     s.WatchTime = elapsed.TotalHours >= 1 ? string.Format("{0} h {1:00} min", (int)elapsed.TotalHours, elapsed.Minutes)
                         : string.Format("{0} min", Math.Max(0, (int)elapsed.TotalMinutes));
@@ -2087,18 +2041,19 @@ try {
                 else if (eng.LastCheck == DateTime.MinValue) SetState(s, "Iniciando", "Iniciando…", Ui.Muted, Ui.Button, Color.Gray);
                 else SetState(s, "Aguardando", "Nenhum parceiro ao vivo em Tibia", Ui.Amber, Ui.AmberDark, Color.Goldenrod);
 
-                s.VideoColor = Ui.Muted;
-                if (s.LightMode)
+                s.VideoText = "";
+                if (cur != null)
                 {
-                    if (cur == null) s.VideoText = "Modo leve";
-                    else if (eng.VideoT < 0) { s.VideoText = "Modo leve: conectando…"; s.VideoColor = Ui.Amber; }
-                    else if (eng.VideoOk) { s.VideoText = "Modo leve: vídeo ✓ · chat " + (eng.ChatOk ? "✓" : "…"); s.VideoColor = Ui.Green; }
-                    else { s.VideoText = "Modo leve: vídeo sem resposta · tentando de novo"; s.VideoColor = Ui.Amber; }
+                    if (s.LightMode)
+                    {
+                        if (eng.VideoT < 0) s.VideoText = "conectando…";
+                        else if (eng.VideoOk) s.VideoText = "vídeo ✓ · chat " + (eng.ChatOk ? "✓" : "…");
+                        else s.VideoText = "vídeo sem resposta, tentando de novo";
+                    }
+                    else if (eng.VideoT < 0) s.VideoText = "carregando";
+                    else if (eng.VideoOk) s.VideoText = "vídeo rodando";
+                    else s.VideoText = "parado, recarregando";
                 }
-                else if (cur == null) s.VideoText = "Vídeo: —";
-                else if (eng.VideoT < 0) { s.VideoText = "Vídeo: carregando"; s.VideoColor = Ui.Amber; }
-                else if (eng.VideoOk) { s.VideoText = "Vídeo: rodando OK (" + (int)eng.VideoT + " s)"; s.VideoColor = Ui.Green; }
-                else { s.VideoText = "Vídeo: parado · recarga automática"; s.VideoColor = Ui.Amber; }
             }
             return s;
         }
@@ -2113,10 +2068,9 @@ try {
         {
             string line;
             while (App.UiLog.TryDequeue(out line)) panel.AppendLog(line);
-            panel.UpdatePreview();
-            var s = Take();
-            miStatus.Text = Shorten(s.StatusText, 60);
-            miPause.Text = s.Paused ? "Retomar" : "Pausar";
+            double elapsedSeconds = sessionClock.Elapsed.TotalSeconds;
+            sessionClock.Restart();
+            var s = Take(elapsedSeconds);
             string text = Shorten("LiveStore: " + s.StatusText, 63);
             if (tray.Text != text) tray.Text = text;
             var icon = Ico(s.IconColor);
@@ -2179,6 +2133,7 @@ try {
             {
                 disposed = true;
                 timer.Dispose();
+                updTimer.Dispose();
                 tray.Dispose();
                 menu.Dispose();
                 defaultItemFont.Dispose();
@@ -2352,7 +2307,7 @@ try {
             header = new Label
             {
                 Dock = DockStyle.Fill, Margin = Padding.Empty, BackColor = Ui.Button,
-                AccessibleName = "Canal, Viewers, Jogo, Título"
+                AccessibleName = "Canal, Viewers, Título"
             };
             header.Paint += PaintHeader;
             return header;
@@ -2406,6 +2361,17 @@ try {
             if (currentFont != null) currentFont.Dispose();
             currentFont = null;
             base.OnFontChanged(e);
+            if (rowImages != null)
+            {
+                int rowHeight = Math.Max(26, Font.Height + 10);
+                if (rowImages.ImageSize.Height != rowHeight)
+                {
+                    rowImages.Images.Clear();
+                    rowImages.ImageSize = new Size(1, rowHeight);
+                    rowImages.Images.Add(rowSpacer);
+                }
+            }
+            ResizeColumns();
             if (header != null) header.Invalidate();
         }
 
@@ -2445,8 +2411,8 @@ try {
             if (!IsHandleCreated || Columns.Count != 3) return;
 
             int width = Math.Max(0, ClientSize.Width - SystemInformation.VerticalScrollBarWidth);
-            int channel = Math.Min(180, width / 4);
-            int viewers = Math.Min(78, width / 5);
+            int channel = Math.Min(12 * Font.Height, width / 4);
+            int viewers = Math.Min(5 * Font.Height + 3, width / 5);
             int title = width - channel - viewers;
             if (Columns[0].Width == channel && Columns[1].Width == viewers && Columns[2].Width == title) return;
 
