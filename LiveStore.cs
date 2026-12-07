@@ -98,6 +98,8 @@ namespace LiveStore
         public bool SoTibia = true;
         // o RubinOT só conta Live Coins em lives com "!rubinot" no título (regra da Live Store)
         public bool ExigirRubinot = true;
+        // lives com pelo menos este número de viewers passam na frente de tudo (0 = desligado)
+        public int PrioridadeViewers = 4000;
         public int ChecarSeg = 60;
         // Modo leve (padrão): sem navegador, presença no chat + pedidos de vídeo. Confirmado que conta Live Coins.
         public bool ModoLeve = true;
@@ -128,6 +130,7 @@ namespace LiveStore
                 c.Ignorar = Lst(o, "ignorar");
                 var st = Json.Get(o, "soTibia"); if (st is bool) c.SoTibia = (bool)st;
                 var er = Json.Get(o, "exigirRubinot"); if (er is bool) c.ExigirRubinot = (bool)er;
+                int pv; if (int.TryParse(Json.Str(o, "prioridadeViewers"), out pv)) c.PrioridadeViewers = Math.Max(0, pv);
                 int n; if (int.TryParse(Json.Str(o, "checarSeg"), out n)) c.ChecarSeg = Math.Min(3600, Math.Max(20, n));
                 c.Navegador = Json.Str(o, "navegador") ?? "";
                 var ml = Json.Get(o, "modoLeve"); if (ml is bool) c.ModoLeve = (bool)ml;
@@ -157,6 +160,7 @@ namespace LiveStore
             sb.Append("  \"team\": " + Json.Ser(Team) + ",\n");
             sb.Append("  \"soTibia\": " + (SoTibia ? "true" : "false") + ",\n");
             sb.Append("  \"exigirRubinot\": " + (ExigirRubinot ? "true" : "false") + ",\n");
+            sb.Append("  \"prioridadeViewers\": " + PrioridadeViewers + ",\n");
             sb.Append("  \"checarSeg\": " + ChecarSeg + ",\n");
             sb.Append("  \"navegador\": " + Json.Ser(Navegador) + ",\n");
             sb.Append("  \"modoLeve\": " + (ModoLeve ? "true" : "false") + ",\n");
@@ -827,6 +831,22 @@ try {
         public DateTime WatchStart, LastCheck;
         public double VideoT = -1;
         public bool VideoOk, Paused, NeedLogin, LoggingIn, LightMode, ChatOk;
+        public List<string> Favoritos = new List<string>();
+
+        // adiciona/remove um canal dos favoritos (grava no config.json; vale no próximo ciclo)
+        public void ToggleFavorito(string login)
+        {
+            if (string.IsNullOrEmpty(login)) return;
+            login = login.ToLowerInvariant();
+            Enqueue(() =>
+            {
+                var c = Config.Load();
+                if (Config.LastLoadFailed) { App.Log("config.json está com erro agora; corrija e tente de novo."); return; }
+                if (c.Favoritos.Remove(login)) App.Log("Removido dos favoritos: " + login + ".");
+                else { c.Favoritos.Add(login); App.Log("Favoritado: " + login + " (prioridade " + c.Favoritos.Count + ")."); }
+                c.Save();
+            });
+        }
 
         // liga/desliga o modo leve (grava no config.json; o motor troca no próximo ciclo)
         public void SetModoLeve(bool on)
@@ -989,19 +1009,45 @@ try {
         {
             if (lives.Count == 0) return null;
             if (forced != null) { var f = lives.FirstOrDefault(x => x.Login == forced); if (f != null) return f; }
-            foreach (var fav in cfg.Favoritos) { var f = lives.FirstOrDefault(x => x.Login == fav); if (f != null) return f; }
-            var top = lives[0]; // a lista já vem ordenada por viewers (maior primeiro)
+            // Prioridade (só entre lives que já passaram no filtro: Tibia + !rubinot):
+            //   0) live com PrioridadeViewers+ viewers (4.000 por padrão) — a maior delas
+            //   1) favoritos, na ordem do config
+            //   2) o resto, pela live com mais viewers
+            int limite = cfg.PrioridadeViewers;
+            var favs = cfg.Favoritos;
             var cur = lives.FirstOrDefault(x => x.Login == atual);
-            if (cur == null || cur == top) return top;
-            // vai para a live com mais viewers, mas sem ficar pulando: o RubinOT credita em blocos de 5 min por canal,
-            // então só troca se a outra tiver 15% a mais e já estivermos há 10 min nesta
+            Func<Partner, int> tier = x =>
+            {
+                // folga de 10% para a live atual não ficar entrando e saindo da prioridade por oscilação de viewers
+                bool isCur = cur != null && x.Login == cur.Login;
+                if (limite > 0 && x.Viewers >= (isCur ? limite * 0.9 : limite)) return 0;
+                return favs.Contains(x.Login) ? 1 : 2;
+            };
+            Func<Partner, int> favIdx = x => { int i = favs.IndexOf(x.Login); return i < 0 ? int.MaxValue : i; };
+            var best = lives.OrderBy(tier).ThenBy(x => tier(x) == 1 ? favIdx(x) : 0).ThenByDescending(x => x.Viewers).First();
+            if (cur == null || best.Login == cur.Login) return best;
+
+            int tb = tier(best), tc = tier(cur);
+            if (tb < tc)
+            {
+                App.Log(tb == 0 ? "Live com " + limite.ToString("N0", new CultureInfo("pt-BR")) + "+ viewers: indo para " + best.Nome + " (" + best.Viewers + ")."
+                                : "Favorito ao vivo: indo para " + best.Nome + ".");
+                return best;
+            }
+            if (tb == 1)
+            {
+                if (favIdx(best) < favIdx(cur)) { App.Log("Favorito com prioridade maior ao vivo: indo para " + best.Nome + "."); return best; }
+                return cur;
+            }
+            // mesmo nível (4k+ ou resto): vai para a de mais viewers, mas sem ficar pulando — o RubinOT credita
+            // em blocos de 5 min por canal, então só troca se a outra tiver 15% a mais e já estivermos há 10 min nesta
             DateTime since; lock (L) since = WatchStart;
-            bool muitoMaior = top.Viewers >= cur.Viewers * 1.15;
+            bool muitoMaior = best.Viewers >= cur.Viewers * 1.15;
             bool tempoMinimo = (DateTime.Now - since).TotalMinutes >= 10;
             if (muitoMaior && tempoMinimo)
             {
-                App.Log("Trocando para a live com mais viewers: " + top.Nome + " (" + top.Viewers + " contra " + cur.Viewers + ").");
-                return top;
+                App.Log("Trocando para a live com mais viewers: " + best.Nome + " (" + best.Viewers + " contra " + cur.Viewers + ").");
+                return best;
             }
             return cur;
         }
@@ -1131,7 +1177,7 @@ try {
         void Tick()
         {
             cfg = Config.Load();
-            lock (L) LightMode = cfg.ModoLeve;
+            lock (L) { LightMode = cfg.ModoLeve; Favoritos = cfg.Favoritos.ToList(); }
             bool paused, needLogin; string forced; Partner cur;
             lock (L) { paused = Paused; needLogin = NeedLogin; forced = Forced; cur = Current; }
 
@@ -1296,7 +1342,7 @@ try {
     // ───────────────────────── Atualização (sempre pergunta; só instala .exe assinado pela chave do autor) ─────────────────────────
     static class Updater
     {
-        public const string Version = "1.10";
+        public const string Version = "1.11";
         const string Repo = "ottospike/LiveStore";
         const string Api = "https://api.github.com/repos/" + Repo + "/releases/latest";
         const string Page = "https://github.com/" + Repo + "/releases/latest";
@@ -1692,7 +1738,7 @@ try {
             var liveCard = Card(new[] { 47f, 53f }, 26, 24, 0);
             liveCard.Margin = Padding.Empty;
             liveCard.Controls.Add(Heading("Ao vivo agora"), 0, 0);
-            var hint = Ui.Label("duplo clique fixa um canal", Ui.Muted);
+            var hint = Ui.Label("duplo clique fixa · botão direito favorita", Ui.Muted);
             hint.Font = OwnFont(8.5f, FontStyle.Regular);
             hint.TextAlign = ContentAlignment.MiddleRight;
             liveCard.Controls.Add(hint, 1, 0);
@@ -1705,6 +1751,32 @@ try {
                 App.Log("Canal fixado manualmente: " + selected);
                 eng.WakeNow();
             };
+            // botão direito num canal: favoritar / fixar
+            var ctx = new ContextMenuStrip { Renderer = new UiMenuRenderer(), ShowImageMargin = false };
+            var miFav = new ToolStripMenuItem("Favoritar");
+            var miFix = new ToolStripMenuItem("Fixar este canal");
+            ctx.Items.Add(miFav); ctx.Items.Add(miFix);
+            ctx.Opening += (s, a) =>
+            {
+                if (lives.SelectedItems.Count == 0) { a.Cancel = true; return; }
+                var sel = (string)lives.SelectedItems[0].Tag;
+                bool fav; lock (eng.L) fav = eng.Favoritos.Contains(sel);
+                miFav.Text = fav ? "Remover dos favoritos" : "Favoritar";
+            };
+            miFav.Click += (s, a) =>
+            {
+                if (lives.SelectedItems.Count == 0) return;
+                eng.ToggleFavorito((string)lives.SelectedItems[0].Tag);
+            };
+            miFix.Click += (s, a) =>
+            {
+                if (lives.SelectedItems.Count == 0) return;
+                var selected = (string)lives.SelectedItems[0].Tag;
+                lock (eng.L) eng.Forced = selected;
+                App.Log("Canal fixado manualmente: " + selected);
+                eng.WakeNow();
+            };
+            lives.ContextMenuStrip = ctx;
             var liveHeader = lives.CreateHeader();
             liveCard.Controls.Add(liveHeader, 0, 1);
             liveCard.SetColumnSpan(liveHeader, 2);
@@ -1881,7 +1953,7 @@ try {
             if (s.LastCheck != lastListUpdate)
             {
                 lastListUpdate = s.LastCheck;
-                lives.ReplaceRows(s.Lives);
+                lives.ReplaceRows(s.Lives, s.Favoritos);
             }
             lives.SetCurrent(s.ChannelLogin);
         }
@@ -1907,6 +1979,7 @@ try {
         {
             public string Account, State, StatusText, ChannelLogin, Channel, WatchTime, VideoText, Forced;
             public List<Partner> Lives;
+            public List<string> Favoritos;
             public DateTime LastCheck;
             public int Viewers, SessionCoins;
             public bool Paused, NeedLogin, LoggingIn, LightMode;
@@ -2124,7 +2197,7 @@ try {
             var s = new Snap();
             lock (eng.L)
             {
-                s.Account = eng.Account; s.Lives = eng.Lives; s.LastCheck = eng.LastCheck;
+                s.Account = eng.Account; s.Lives = eng.Lives; s.LastCheck = eng.LastCheck; s.Favoritos = eng.Favoritos;
                 s.Paused = eng.Paused; s.NeedLogin = eng.NeedLogin; s.LoggingIn = eng.LoggingIn;
                 s.Forced = eng.Forced; s.LightMode = eng.LightMode;
                 var cur = eng.Current;
@@ -2633,7 +2706,7 @@ try {
             return header;
         }
 
-        public void ReplaceRows(List<Partner> partners)
+        public void ReplaceRows(List<Partner> partners, List<string> favoritos)
         {
             var selected = SelectedItems.Count == 0 ? null : (string)SelectedItems[0].Tag;
             BeginUpdate();
@@ -2642,7 +2715,8 @@ try {
                 Items.Clear();
                 foreach (var partner in partners)
                 {
-                    var item = new ListViewItem(new[] { partner.Nome, partner.Viewers.ToString("N0", ViewerCulture),
+                    var nome = (favoritos != null && favoritos.Contains(partner.Login) ? "★ " : "") + partner.Nome;
+                    var item = new ListViewItem(new[] { nome, partner.Viewers.ToString("N0", ViewerCulture),
                         partner.Title }) { Tag = partner.Login };
                     Items.Add(item);
                     if (selected != null && partner.Login == selected) item.Selected = true;
@@ -2732,6 +2806,9 @@ try {
             Invalidate();
         }
 
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+
         void ResizeColumns()
         {
             if (!IsHandleCreated || Columns.Count != 3 || resizingColumns) return;
@@ -2746,6 +2823,10 @@ try {
                     Rectangle client;
                     if (!GetClientRect(Handle, out client)) break;
                     int width = client.Width;
+                    // reserva sempre o espaço da barra vertical: senão, quando ela aparece depois, surge a horizontal
+                    bool hasVScroll = (GetWindowLong(Handle, -16) & 0x00200000) != 0; // GWL_STYLE & WS_VSCROLL
+                    if (!hasVScroll) width -= SystemInformation.VerticalScrollBarWidth;
+                    width = Math.Max(0, width - 1);
                     int channel = Math.Min(12 * Font.Height, width * 29 / 100);
                     int viewers = Math.Min(6 * Font.Height, width / 5);
                     int title = width - channel - viewers;
