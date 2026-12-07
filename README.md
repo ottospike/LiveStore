@@ -55,7 +55,8 @@ Os arquivos ficam em `%LOCALAPPDATA%\LiveStore\config.json`. O botão **Config**
 |---|---|
 | `team` | Twitch Team usada para descobrir parceiros (padrão `rubinot`) |
 | `canais` | Canais extras que também valem |
-| `favoritos` | Canais que têm prioridade quando estão ao vivo, na ordem da lista |
+| `favoritos` | Canais com prioridade quando estão ao vivo, na ordem da lista. Também dá para favoritar com o botão direito na lista do painel (aparecem com ★) |
+| `prioridadeViewers` | Lives com pelo menos este número de viewers passam na frente de tudo, até dos favoritos (padrão `4000`; `0` desliga) |
 | `ignorar` | Canais que nunca serão assistidos |
 | `soTibia` | Só assiste lives em Tibia ou com "Rubin" no título (padrão `true`) |
 | `exigirRubinot` | Só assiste lives com `!rubinot` no título, a regra do RubinOT para contar Live Coins (padrão `true`) |
@@ -74,7 +75,7 @@ O app consulta a API pública da Twitch (`gql.twitch.tv`) sem usar a sua conta:
 1. os membros da Twitch Team `rubinot`;
 2. os canais listados em `canais` no `config.json`.
 
-Ele fica com quem está **ao vivo** com `!rubinot` no título e vai para a live com mais viewers. Seus favoritos têm prioridade. Para não perder os blocos de 5 min que o RubinOT credita por canal, ele só troca para uma live maior quando ela tem pelo menos 15% mais viewers e ele já está há 10 min na atual. Ele também troca sozinho quando:
+Ele fica com quem está **ao vivo** com `!rubinot` no título e escolhe nesta ordem: **1)** live com 4.000+ viewers (`prioridadeViewers`); **2)** seus favoritos, na ordem; **3)** a live com mais viewers. Canal fixado (duplo clique) vem antes de tudo. Para não perder os blocos de 5 min que o RubinOT credita por canal, ele só troca para uma live maior quando ela tem pelo menos 15% mais viewers e ele já está há 10 min na atual. Ele também troca sozinho quando:
 
 - a live acaba;
 - o streamer sai de Tibia;
